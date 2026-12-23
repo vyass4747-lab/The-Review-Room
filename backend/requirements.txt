@@ -1,0 +1,17 @@
+fastapi
+uvicorn[standard]
+pydantic
+pydantic-settings
+sqlalchemy
+psycopg[binary]
+alembic
+httpx
+requests
+beautifulsoup4
+pandas
+numpy
+scikit-learn
+transformers
+torch
+sentence-transformers
+pytest
