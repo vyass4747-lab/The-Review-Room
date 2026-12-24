@@ -3,5 +3,5 @@
 from pydantic import BaseModel
 
 class ProductCreate(BaseModel):
-    brand: str
-    product_name: str
+    brand: str(min_length=1)
+    product_name: str(min_length=1)

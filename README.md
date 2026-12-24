@@ -2,7 +2,7 @@
 
 **Turning customer reviews into meaningful product intelligence.**
 
-ProductPulse AI is an AI-powered product intelligence platform that discovers products across online sources, collects accessible customer reviews, analyzes customer sentiment, identifies product-specific strengths and weaknesses, and generates actionable insights.
+The Review Room is an AI-powered product intelligence platform that discovers products across online sources, collects accessible customer reviews, analyzes customer sentiment, identifies product-specific strengths and weaknesses, and generates actionable insights.
 
 Our goal is to help users understand what customers genuinely think about a product without manually browsing multiple websites and analyzing hundreds of reviews.
 
@@ -12,7 +12,7 @@ Our goal is to help users understand what customers genuinely think about a prod
 
 Customer reviews contain valuable information about product quality, pricing, performance, packaging, usability, and customer satisfaction. However, this information is scattered across multiple platforms.
 
-ProductPulse AI aims to bring this information together and transform unstructured customer feedback into structured, meaningful, and actionable product intelligence.
+this aims to bring this information together and transform unstructured customer feedback into structured, meaningful, and actionable product intelligence.
 
 ### Core Capabilities
 

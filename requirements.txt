@@ -1,0 +1,26 @@
+
+# Backend Framework
+fastapi
+uvicorn[standard]
+
+# Data Validation and Configuration
+pydantic
+python-dotenv
+
+# data discovery
+tavily-python
+
+# HTTP Requests and Web Scraping
+requests
+httpx
+beautifulsoup4
+lxml
+
+# Data Processing
+pandas
+numpy
+
+# Database and ORM (Future Integration)
+sqlalchemy
+psycopg2-binary
+alembic
