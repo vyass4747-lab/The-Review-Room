@@ -1,52 +1,64 @@
-from tavily import TavilyClient
 import os
+
 from dotenv import load_dotenv
-load_dotenv()
+from tavily import TavilyClient
 from urllib.parse import urlparse
 
-TAVILY_API_KEY = os.getenv("TAVILY_API_KEY")
 
-tavily_client = TavilyClient(api_key = TAVILY_API_KEY)
+load_dotenv()
 
-def discovery_agent(brand: str, product_name: str):
 
-    query = (
-        f"Buy {brand} {product_name} online in India. "
-        f"Find ecommerce product listings with prices."
+def discovery_agent(brand, product_name):
+    api_key = os.getenv("TAVILY_API_KEY")
+
+    if not api_key:
+        raise ValueError(
+            "TAVILY_API_KEY not found in .env"
+        )
+
+    client = TavilyClient(
+        api_key=api_key
     )
 
-    response = tavily_client.search(
+    query = (
+        f"Buy {brand} {product_name} "
+        "online in India. "
+        "Find exact ecommerce product listings "
+        "with product variants and prices."
+    )
+
+    response = client.search(
         query=query,
         search_depth="advanced",
-        max_results=20,
-        auto_parameters=False
+        max_results=15,
+        auto_parameters=False,
     )
 
     products = []
 
-    for result in response["results"]:
+    for result in response.get("results", []):
+        url = result.get("url")
 
-        url = result["url"]
-        website = urlparse(url).netloc.removeprefix("www.")
+        if not url:
+            continue
 
-        products.append({
-            "website": website,
-            "title": result["title"],
-            "url": url,
-            "description": result["content"]
-        })
+        website = (
+            urlparse(url)
+            .netloc
+            .lower()
+            .removeprefix("www.")
+        )
+
+        products.append(
+            {
+                "website": website,
+                "title": result.get("title", ""),
+                "url": url,
+                "description": result.get(
+                    "content",
+                    "",
+                ),
+            }
+        )
 
     return products
-
-if __name__ == '__main__':
-    result = discovery_agent('minimalist','vitamic C serum')
-
-    for product in result:
-
-        print("Website:", product["website"])
-        print("Title:", product["title"])
-        print("URL:", product["url"])
-        print("-" * 80)
-
-
-    

@@ -6,8 +6,6 @@ The Review Room is an AI-powered product intelligence platform that discovers pr
 
 Our goal is to help users understand what customers genuinely think about a product without manually browsing multiple websites and analyzing hundreds of reviews.
 
----
-
 ## 1. Project Vision
 
 Customer reviews contain valuable information about product quality, pricing, performance, packaging, usability, and customer satisfaction. However, this information is scattered across multiple platforms.

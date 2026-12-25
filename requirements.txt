@@ -24,3 +24,4 @@ numpy
 sqlalchemy
 psycopg2-binary
 alembic
+# apify-client
