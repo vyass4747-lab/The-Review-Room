@@ -2,8 +2,10 @@ import asyncio
 import json
 import os
 import re
+import time
+from difflib import SequenceMatcher
 
-from collections import Counter
+from collections import Counter, defaultdict
 
 from urllib.parse import (
     urlparse,
@@ -14,30 +16,16 @@ from urllib.parse import (
 )
 
 from dotenv import load_dotenv
-
 from groq import AsyncGroq
-
 from playwright.async_api import async_playwright
 
-
-# -----------------------------
-# DATABASE IMPORTS
-# -----------------------------
-
 from app.database.connection import init_db
-
 from app.database.repository import save_reviews_to_db
 
-
-# -----------------------------
-# EXISTING AGENT IMPORTS
-# -----------------------------
-
-from app.agents.discovery_agent import (
-    discovery_agent,
-)
+from app.agents.discovery_agent import discovery_agent
 
 from app.agents.collections.common import (
+    extract_quantity,
     extract_variant,
 )
 
@@ -69,27 +57,164 @@ from app.agents.collections.official import (
 load_dotenv()
 
 
-# -----------------------------
-# MARKETPLACE COLLECTORS
-# -----------------------------
-
 COLLECTORS = {
-
     "amazon.in": amazon_reviews,
-
     "flipkart.com": flipkart_reviews,
-
     "nykaa.com": nykaa_reviews,
-
     "purplle.com": purple_reviews,
-
     "myntra.com": myntra_reviews,
-
 }
 
 
+MAX_PARALLEL_SITES = int(
+    os.getenv("COLLECTION_WORKERS", "3")
+)
+
+MAX_URLS_PER_SITE = int(
+    os.getenv("COLLECTION_MAX_URLS_PER_SITE", "2")
+)
+
+MAX_REVIEW_PAGES = int(
+    os.getenv("COLLECTION_MAX_PAGES", "2")
+)
+
+IDENTITY_STOP_WORDS = {
+    "buy",
+    "india",
+    "original",
+    "online",
+    "product",
+    "review",
+    "reviews",
+    "shop",
+}
+
+
+def normalize_identity_text(value):
+    return re.sub(
+        r"[^a-z0-9]+",
+        " ",
+        str(value or "").casefold(),
+    ).strip()
+
+
+def identity_tokens(value):
+    return {
+        token
+        for token in normalize_identity_text(value).split()
+        if token not in IDENTITY_STOP_WORDS
+    }
+
+
+def deterministic_candidate_identity(
+    brand,
+    product_name,
+    candidate,
+):
+    title = str(candidate.get("title") or "")
+    description = str(candidate.get("description") or "")
+    url = str(candidate.get("url") or "")
+    candidate_text = " ".join(
+        [title, description, url]
+    )
+
+    normalized_brand = normalize_identity_text(brand)
+    normalized_candidate = normalize_identity_text(candidate_text)
+    brand_compact = normalized_brand.replace(" ", "")
+    candidate_compact = normalized_candidate.replace(" ", "")
+
+    brand_match = (
+        normalized_brand in normalized_candidate
+        or brand_compact in candidate_compact
+        or bool(
+            identity_tokens(brand)
+            and identity_tokens(brand).issubset(
+                identity_tokens(candidate_text)
+            )
+        )
+    )
+
+    requested_variant = extract_variant(product_name)
+    candidate_variant = (
+        extract_variant(title)
+        or extract_variant(description)
+        or extract_variant(url)
+    )
+
+    if (
+        requested_variant
+        and candidate_variant
+        and requested_variant != candidate_variant
+    ):
+        return False, 0.0, "concentration mismatch"
+
+    requested_quantity = extract_quantity(product_name)
+    candidate_quantity = (
+        extract_quantity(title)
+        or extract_quantity(description)
+        or extract_quantity(url)
+    )
+
+    if (
+        requested_quantity
+        and candidate_quantity
+        and requested_quantity != candidate_quantity
+    ):
+        return False, 0.0, "quantity mismatch"
+
+    requested_tokens = identity_tokens(product_name)
+    candidate_tokens = identity_tokens(candidate_text)
+    url_tokens = identity_tokens(
+        urlparse(url).path
+    )
+
+    if not requested_tokens:
+        return False, 0.0, "empty product identity"
+
+    overlap = len(
+        requested_tokens.intersection(candidate_tokens)
+    ) / len(requested_tokens)
+
+    normalized_name = normalize_identity_text(product_name)
+    normalized_title = normalize_identity_text(title)
+    sequence_score = SequenceMatcher(
+        None,
+        normalized_name,
+        normalized_title,
+    ).ratio()
+
+    score = (overlap * 0.75) + (sequence_score * 0.25)
+
+    if not brand_match:
+        return False, score, "brand mismatch"
+
+    if (
+        candidate.get("source_type") == "marketplace"
+        and url_tokens
+        and requested_tokens
+    ):
+        url_overlap = len(
+            requested_tokens.intersection(url_tokens)
+        ) / len(requested_tokens)
+
+        if url_overlap < 0.34:
+            return (
+                False,
+                score,
+                "marketplace title/URL identity mismatch",
+            )
+
+    if score >= 0.72 and overlap >= 0.55:
+        return True, score, "deterministic identity match"
+
+    if overlap >= 0.35:
+        return None, score, "ambiguous identity"
+
+    return False, score, "insufficient product identity"
+
+
 # -----------------------------
-# IDENTIFY WEBSITE
+# WEBSITE IDENTIFICATION
 # -----------------------------
 
 def identify_website(url):
@@ -111,7 +236,7 @@ def identify_website(url):
 
 
 # -----------------------------
-# CHECK PRODUCT URL
+# PRODUCT URL VALIDATION
 # -----------------------------
 
 def looks_like_product(
@@ -153,20 +278,14 @@ def looks_like_product(
     )
 
 
-# -----------------------------
-# NORMALIZE URL
-# -----------------------------
-
 def normalize_url(url):
 
     parsed = urlparse(url)
 
     important_keys = {
-
         "pid",
         "skuid",
         "variant",
-
     }
 
     query = [
@@ -182,6 +301,7 @@ def normalize_url(url):
     ]
 
     return urlunparse(
+
         (
             parsed.scheme.lower(),
 
@@ -195,12 +315,9 @@ def normalize_url(url):
 
             "",
         )
+
     )
 
-
-# -----------------------------
-# MATCH PRODUCT VARIANT
-# -----------------------------
 
 def matches_requested_variant(
     requested_variant,
@@ -221,25 +338,27 @@ def matches_requested_variant(
         extract_variant(
             discovered_product.get(
                 "title",
-                "",
+                ""
             )
         )
 
     )
 
-    # Unknown variant is allowed.
+    # Unknown variant is allowed only after
+    # product candidate selection.
 
     if not discovered_variant:
         return True
 
     return (
-        discovered_variant
-        == requested_variant
+        str(discovered_variant).strip().lower()
+        ==
+        str(requested_variant).strip().lower()
     )
 
 
 # -----------------------------
-# REMOVE CURRENT RUN DUPLICATES
+# REVIEW DEDUPLICATION
 # -----------------------------
 
 def remove_duplicates(reviews):
@@ -248,12 +367,16 @@ def remove_duplicates(reviews):
 
     for review in reviews:
 
+        review_id = review.get("review_id")
+
+        source = review.get("source")
+
+        if not review_id or not source:
+            continue
+
         key = (
-
-            review["source"],
-
-            review["review_id"],
-
+            str(source).strip().lower(),
+            str(review_id).strip(),
         )
 
         unique[key] = review
@@ -262,7 +385,246 @@ def remove_duplicates(reviews):
 
 
 # -----------------------------
-# EXTRACT OFFICIAL PRODUCT LINKS
+# GROQ CANDIDATE SELECTION
+# -----------------------------
+
+async def select_product_candidates(
+    brand,
+    product_name,
+    candidates,
+):
+
+    if not candidates:
+        return []
+
+    deterministic_matches = []
+    ambiguous_candidates = []
+
+    for index, candidate in enumerate(candidates):
+        accepted, score, reason = deterministic_candidate_identity(
+            brand,
+            product_name,
+            candidate,
+        )
+
+        print(
+            f"[Candidate] {candidate.get('url')} — "
+            f"{reason} (score={score:.2f})"
+        )
+
+        if accepted is True:
+            deterministic_matches.append(candidate)
+        elif accepted is None:
+            ambiguous_candidates.append((index, candidate))
+
+    api_key = os.getenv("GROQ_API_KEY")
+
+    if not api_key:
+
+        print(
+            "[Groq] GROQ_API_KEY missing. "
+            "Using deterministic candidate matches only."
+        )
+
+        return deterministic_matches
+
+    if not ambiguous_candidates:
+        print(
+            "[Candidate] No ambiguous candidates; "
+            "Groq confirmation skipped."
+        )
+        return deterministic_matches
+
+    client = AsyncGroq(
+        api_key=api_key,
+        timeout=float(
+            os.getenv("CANDIDATE_MATCH_TIMEOUT_SECONDS", "20")
+        ),
+        max_retries=1,
+    )
+
+    payload = []
+    payload_indexes = []
+
+    for index, item in ambiguous_candidates:
+        payload_indexes.append(index)
+
+        payload.append(
+
+            {
+                "id": index,
+
+                "website": item.get(
+                    "website",
+                    ""
+                ),
+
+                "title": item.get(
+                    "title",
+                    ""
+                ),
+
+                "url": item["url"],
+
+                "description": item.get(
+                    "description",
+                    ""
+                )[:700],
+
+                "source_type": item.get(
+                    "source_type",
+                    "marketplace"
+                ),
+            }
+
+        )
+
+    system_prompt = """
+You are an ecommerce product identity matching assistant.
+
+Select candidates that refer to the product requested by the user.
+
+Rules:
+- Match the brand and product type.
+- Match important ingredients or active components.
+- Match concentration and quantity when explicitly requested.
+- Allow capitalization, spelling and word-order differences.
+- Reject unrelated products, bundles and combos.
+- Reject different concentrations when concentration is specified.
+- Reject different product types.
+- Do not invent candidates.
+- Return only supplied numeric IDs.
+- If no product can be confidently matched, return an empty list.
+
+Official collection pages:
+- A relevant official collection page may be selected
+  because its individual product links will be checked later.
+
+Return only valid JSON:
+
+{
+    "matching_ids": [0, 1]
+}
+"""
+
+    user_prompt = f"""
+Requested brand: {brand}
+
+Requested product: {product_name}
+
+Candidates:
+{json.dumps(payload, ensure_ascii=False)}
+"""
+
+    try:
+
+        print(
+            "\n[Groq] Matching discovered "
+            "product candidates..."
+        )
+
+        response = await client.chat.completions.create(
+
+            model=os.getenv(
+                "GROQ_MODEL",
+                "openai/gpt-oss-120b",
+            ),
+
+            messages=[
+                {
+                    "role": "system",
+                    "content": system_prompt,
+                },
+                {
+                    "role": "user",
+                    "content": user_prompt,
+                },
+            ],
+
+            response_format={
+                "type": "json_object"
+            },
+
+            temperature=0,
+
+            max_completion_tokens=1500,
+        )
+
+        result = json.loads(
+            response.choices[0].message.content
+        )
+
+        matching_ids = result.get(
+            "matching_ids",
+            []
+        )
+
+        if not isinstance(matching_ids, list):
+            raise ValueError(
+                "Invalid matching_ids"
+            )
+
+        selected = []
+
+        seen_ids = set()
+
+        selected = list(deterministic_matches)
+        selected_ids = {
+            id(candidate)
+            for candidate in selected
+        }
+
+        for value in matching_ids:
+
+            if isinstance(value, bool):
+                continue
+
+            try:
+                index = int(value)
+
+            except (TypeError, ValueError):
+                continue
+
+            if not 0 <= index < len(payload_indexes):
+                continue
+
+            original_index = payload_indexes[index]
+
+            if original_index in seen_ids:
+                continue
+
+            seen_ids.add(original_index)
+
+            candidate = candidates[original_index]
+
+            if id(candidate) not in selected_ids:
+                selected.append(candidate)
+                selected_ids.add(id(candidate))
+
+        print(
+            f"[Groq] Ambiguous candidates confirmed: "
+            f"{len(seen_ids)}"
+        )
+
+        print(
+            f"[Candidate] Final verified candidates: "
+            f"{len(selected)}"
+        )
+
+        return selected
+
+    except Exception as error:
+
+        print(
+            f"[Groq] Candidate matching failed: "
+            f"{error}. Using deterministic matches only."
+        )
+
+        return deterministic_matches
+
+
+# -----------------------------
+# OFFICIAL COLLECTION PAGE
 # -----------------------------
 
 async def extract_official_product_links(
@@ -286,7 +648,6 @@ async def extract_official_product_links(
             args=[
                 "--disable-http2",
             ],
-
         )
 
         try:
@@ -299,15 +660,25 @@ async def extract_official_product_links(
 
                 wait_until="domcontentloaded",
 
-                timeout=60000,
-
+                timeout=30000,
             )
 
-            await page.wait_for_timeout(3000)
+            try:
+
+                await page.locator(
+                    "a[href*='/products/']"
+                ).first.wait_for(
+                    timeout=10000
+                )
+
+            except Exception:
+
+                pass
 
             links = await page.locator(
                 "a[href*='/products/']"
             ).evaluate_all(
+
                 """
                 elements => elements.map(element => ({
                     href: element.href,
@@ -339,24 +710,38 @@ async def extract_official_product_links(
                     full_url,
                     "official",
                 ):
-
                     continue
 
-                if full_url in seen:
+                normalized = normalize_url(
+                    full_url
+                )
+
+                if normalized in seen:
                     continue
 
-                seen.add(full_url)
+                seen.add(normalized)
 
-                product_links.append({
+                product_links.append(
 
-                    "url": full_url,
+                    {
+                        "website": official_domain,
 
-                    "title": link.get(
-                        "title",
-                        "",
-                    ),
+                        "url": full_url,
 
-                })
+                        "title": link.get(
+                            "title",
+                            ""
+                        ),
+
+                        "description": "",
+
+                        "source_type": "official",
+                    }
+
+                )
+
+                if len(product_links) >= 40:
+                    break
 
         finally:
 
@@ -365,119 +750,26 @@ async def extract_official_product_links(
     return product_links
 
 
-# -----------------------------
-# GROQ PRODUCT MATCHING
-# -----------------------------
-
 async def select_official_products(
     brand,
     product_name,
     product_links,
 ):
 
-    if not product_links:
-        return []
+    selected = await select_product_candidates(
 
-    if not os.getenv("GROQ_API_KEY"):
+        brand,
 
-        print(
-            "GROQ_API_KEY missing"
-        )
+        product_name,
 
-        return []
-
-    client = AsyncGroq(
-
-        api_key=os.getenv(
-            "GROQ_API_KEY"
-        )
-
+        product_links,
     )
-
-    prompt = f"""
-    Brand: {brand}
-
-    Requested product: {product_name}
-
-    Select only product URLs matching
-    the requested product.
-
-    Product candidates:
-
-    {json.dumps(product_links, ensure_ascii=False)}
-
-    Reject unrelated products.
-
-    Match requested product type,
-    ingredients, concentration and quantity
-    whenever explicitly specified.
-
-    Return only exact URLs from the candidates.
-
-    Do not invent URLs.
-
-    Return JSON:
-
-    {{
-        "matching_urls": [
-            "https://example.com/products/product"
-        ]
-    }}
-    """
-
-    response = await client.chat.completions.create(
-
-        model=os.getenv(
-            "GROQ_MODEL",
-            "llama-3.3-70b-versatile",
-        ),
-
-        messages=[
-            {
-                "role": "user",
-                "content": prompt,
-            }
-        ],
-
-        response_format={
-            "type": "json_object"
-        },
-
-        temperature=0,
-
-    )
-
-    result = json.loads(
-
-        response.choices[0].message.content
-
-    )
-
-    allowed_urls = {
-
-        item["url"]
-
-        for item in product_links
-
-    }
 
     return [
-
-        url
-
-        for url in result.get(
-            "matching_urls",
-            [],
-        )
-
-        if url in allowed_urls
-
+        item["url"]
+        for item in selected
     ]
 
-
-# -----------------------------
-# RESOLVE OFFICIAL PRODUCT URLS
-# -----------------------------
 
 async def resolve_official_urls(
     brand,
@@ -503,7 +795,7 @@ async def resolve_official_urls(
         return []
 
     print(
-        "Extracting official product links..."
+        "[Official] Extracting product links..."
     )
 
     product_links = (
@@ -515,34 +807,248 @@ async def resolve_official_urls(
     )
 
     print(
-        f"Official product candidates: "
+        f"[Official] Product candidates: "
         f"{len(product_links)}"
     )
 
-    matching_urls = (
+    matching_urls = await select_official_products(
 
-        await select_official_products(
+        brand,
 
-            brand,
+        product_name,
 
-            product_name,
-
-            product_links,
-
-        )
-
+        product_links,
     )
 
     print(
-        f"Matching official products: "
+        f"[Official] Matching products: "
         f"{len(matching_urls)}"
     )
 
-    return matching_urls
+    return matching_urls[:MAX_URLS_PER_SITE]
 
 
 # -----------------------------
-# COLLECTION AGENT
+# COLLECT ONE WEBSITE
+# -----------------------------
+
+async def collect_from_website(
+    website,
+    candidates,
+    brand,
+    product_name,
+    semaphore,
+):
+
+    site_reviews = []
+
+    failed_urls = []
+
+    empty_urls = []
+
+    requested_variant = extract_variant(
+        product_name
+    )
+
+    # Keep a maximum number of product pages
+    # per website to control demo latency.
+
+    candidates = candidates[:MAX_URLS_PER_SITE]
+
+    async with semaphore:
+
+        for product in candidates:
+
+            url = product["url"]
+
+            try:
+
+                if website == "official":
+
+                    product_urls = await resolve_official_urls(
+
+                        brand,
+
+                        product_name,
+
+                        url,
+                    )
+
+                else:
+
+                    product_urls = [url]
+
+                if not product_urls:
+
+                    empty_urls.append(
+
+                        {
+                            "website": website,
+                            "url": url,
+                            "reason": "No matching product page",
+                        }
+
+                    )
+
+                    continue
+
+                for product_url in product_urls:
+
+                    discovered_product = {
+
+                        **product,
+
+                        "url": product_url,
+                    }
+
+                    if not matches_requested_variant(
+
+                        requested_variant,
+
+                        discovered_product,
+                    ):
+
+                        print(
+                            f"[{website}] Variant mismatch: "
+                            f"{product_url}"
+                        )
+
+                        continue
+
+                    print(
+                        f"\n[{website}] Collecting: "
+                        f"{product_url}"
+                    )
+
+                    try:
+
+                        if website == "official":
+
+                            reviews = await collect_official(
+
+                                brand=brand,
+
+                                product_name=product_name,
+
+                                product_url=product_url,
+
+                                max_pages=MAX_REVIEW_PAGES,
+                            )
+
+                        else:
+
+                            collector = COLLECTORS[
+                                website
+                            ]
+
+                            reviews = await collector(
+
+                                product_url=product_url,
+
+                                brand=brand,
+
+                                product_name=product_name,
+
+                                max_pages=MAX_REVIEW_PAGES,
+                            )
+
+                        if not reviews:
+
+                            empty_urls.append(
+
+                                {
+                                    "website": website,
+                                    "url": product_url,
+                                    "reason": "Collector returned no reviews",
+                                }
+
+                            )
+
+                            print(
+                                f"[{website}] No reviews collected"
+                            )
+
+                            continue
+
+                        accepted = []
+
+                        for review in reviews:
+
+                            review_variant = review.get(
+                                "variant"
+                            )
+
+                            if (
+                                requested_variant
+                                and review_variant
+                                and str(review_variant).strip().lower()
+                                != str(requested_variant).strip().lower()
+                            ):
+
+                                continue
+
+                            accepted.append(review)
+
+                        site_reviews.extend(
+                            accepted
+                        )
+
+                        print(
+                            f"[{website}] Accepted reviews: "
+                            f"{len(accepted)}"
+                        )
+
+                    except Exception as error:
+
+                        failed_urls.append(
+
+                            {
+                                "website": website,
+
+                                "url": product_url,
+
+                                "error": str(error),
+                            }
+
+                        )
+
+                        print(
+                            f"[{website}] Collection failed: "
+                            f"{error}"
+                        )
+
+            except Exception as error:
+
+                failed_urls.append(
+
+                    {
+                        "website": website,
+
+                        "url": url,
+
+                        "error": str(error),
+                    }
+
+                )
+
+                print(
+                    f"[{website}] Failed: {error}"
+                )
+
+    return {
+
+        "website": website,
+
+        "reviews": site_reviews,
+
+        "failed_urls": failed_urls,
+
+        "empty_urls": empty_urls,
+    }
+
+
+# -----------------------------
+# MAIN COLLECTION AGENT
 # -----------------------------
 
 async def collection_agent(
@@ -551,26 +1057,30 @@ async def collection_agent(
     discovered_products,
 ):
 
-    all_reviews = []
-
-    failed_urls = []
-
-    empty_urls = []
-
-    seen_urls = set()
-
-    requested_variant = extract_variant(
-        product_name
-    )
-
     print(
         "\n========== COLLECTION AGENT =========="
     )
 
     print(
-        f"Requested variant: "
-        f"{requested_variant}"
+        f"Brand: {brand}"
     )
+
+    print(
+        f"Product: {product_name}"
+    )
+
+    print(
+        f"Requested variant: "
+        f"{extract_variant(product_name)}"
+    )
+
+    # -----------------------------
+    # VALIDATE DISCOVERED URLS
+    # -----------------------------
+
+    candidates = []
+
+    seen_urls = set()
 
     for product in discovered_products:
 
@@ -598,254 +1108,188 @@ async def collection_agent(
 
             continue
 
-        try:
+        if website != "official":
 
-            # -----------------------------
-            # OFFICIAL WEBSITE ROUTING
-            # -----------------------------
-
-            if website == "official":
-
-                product_urls = (
-
-                    await resolve_official_urls(
-
-                        brand,
-
-                        product_name,
-
-                        url,
-
-                    )
-
-                )
-
-                if not product_urls:
-
-                    empty_urls.append({
-
-                        "website": website,
-
-                        "url": url,
-
-                    })
-
-                    print(
-                        f"No matching official "
-                        f"product found: {url}"
-                    )
-
-                    continue
-
-            # -----------------------------
-            # MARKETPLACE ROUTING
-            # -----------------------------
-
-            else:
-
-                if not looks_like_product(
-                    url,
-                    website,
-                ):
-
-                    print(
-                        f"Skipping non-product: {url}"
-                    )
-
-                    continue
-
-                product_urls = [url]
-
-            # -----------------------------
-            # PROCESS PRODUCT URLS
-            # -----------------------------
-
-            for product_url in product_urls:
-
-                discovered_product = {
-
-                    **product,
-
-                    "url": product_url,
-
-                }
-
-                if not matches_requested_variant(
-
-                    requested_variant,
-
-                    discovered_product,
-
-                ):
-
-                    print(
-                        f"Skipping variant mismatch: "
-                        f"{product_url}"
-                    )
-
-                    continue
-
-                normalized = normalize_url(
-                    product_url
-                )
-
-                if normalized in seen_urls:
-
-                    print(
-                        f"Skipping duplicate URL: "
-                        f"{product_url}"
-                    )
-
-                    continue
-
-                seen_urls.add(normalized)
+            if not looks_like_product(
+                url,
+                website,
+            ):
 
                 print(
-                    f"\nCollecting from {website}"
+                    f"Skipping non-product: {url}"
                 )
 
-                print(
-                    f"Product URL: {product_url}"
-                )
+                continue
 
-                try:
+        normalized = normalize_url(url)
 
-                    # -----------------------------
-                    # OFFICIAL COLLECTOR
-                    # -----------------------------
+        if normalized in seen_urls:
+            continue
 
-                    if website == "official":
+        seen_urls.add(normalized)
 
-                        reviews = await collect_official(
+        candidates.append(
 
-                            brand=brand,
-
-                            product_name=product_name,
-
-                            product_url=product_url,
-
-                            max_pages=5,
-
-                        )
-
-                    # -----------------------------
-                    # MARKETPLACE COLLECTOR
-                    # -----------------------------
-
-                    else:
-
-                        collector = COLLECTORS[
-                            website
-                        ]
-
-                        reviews = await collector(
-
-                            product_url=product_url,
-
-                            brand=brand,
-
-                            product_name=product_name,
-
-                        )
-
-                    if not reviews:
-
-                        empty_urls.append({
-
-                            "website": website,
-
-                            "url": product_url,
-
-                        })
-
-                        print(
-                            "No reviews collected"
-                        )
-
-                        continue
-
-                    accepted = []
-
-                    for review in reviews:
-
-                        review_variant = review.get(
-                            "variant"
-                        )
-
-                        if (
-
-                            requested_variant
-
-                            and review_variant
-
-                            and review_variant
-                            != requested_variant
-
-                        ):
-
-                            continue
-
-                        accepted.append(review)
-
-                    all_reviews.extend(
-                        accepted
-                    )
-
-                    print(
-                        f"Accepted reviews: "
-                        f"{len(accepted)}"
-                    )
-
-                except Exception as error:
-
-                    print(
-                        f"Failed {website}: {error}"
-                    )
-
-                    failed_urls.append({
-
-                        "website": website,
-
-                        "url": product_url,
-
-                        "error": str(error),
-
-                    })
-
-        except Exception as error:
-
-            print(
-                f"Failed {website}: {error}"
-            )
-
-            failed_urls.append({
+            {
+                **product,
 
                 "website": website,
+            }
 
-                "url": url,
+        )
 
-                "error": str(error),
-
-            })
+    print(
+        f"Valid candidate URLs: {len(candidates)}"
+    )
 
     # -----------------------------
-    # REMOVE CURRENT RUN DUPLICATES
+    # PRODUCT IDENTITY FILTER
+    # -----------------------------
+
+    matched_candidates = (
+
+        await select_product_candidates(
+
+            brand,
+
+            product_name,
+
+            candidates,
+        )
+
+    )
+
+    # -----------------------------
+    # GROUP BY WEBSITE
+    # -----------------------------
+
+    grouped_candidates = defaultdict(list)
+
+    for candidate in matched_candidates:
+
+        website = candidate["website"]
+
+        grouped_candidates[website].append(
+            candidate
+        )
+
+    # -----------------------------
+    # CONTROLLED PARALLEL COLLECTION
+    # -----------------------------
+
+    semaphore = asyncio.Semaphore(
+        max(1, MAX_PARALLEL_SITES)
+    )
+
+    tasks = []
+
+    for website, items in grouped_candidates.items():
+
+        tasks.append(
+
+            collect_from_website(
+
+                website=website,
+
+                candidates=items,
+
+                brand=brand,
+
+                product_name=product_name,
+
+                semaphore=semaphore,
+            )
+
+        )
+
+    site_results = []
+
+    if tasks:
+
+        site_results = await asyncio.gather(
+            *tasks,
+            return_exceptions=True,
+        )
+
+    all_reviews = []
+
+    failed_urls = []
+
+    empty_urls = []
+
+    for result in site_results:
+
+        if isinstance(result, Exception):
+
+            failed_urls.append(
+
+                {
+                    "website": "unknown",
+
+                    "url": "",
+
+                    "error": str(result),
+                }
+
+            )
+
+            continue
+
+        all_reviews.extend(
+            result["reviews"]
+        )
+
+        failed_urls.extend(
+            result["failed_urls"]
+        )
+
+        empty_urls.extend(
+            result["empty_urls"]
+        )
+
+    # -----------------------------
+    # REMOVE DUPLICATES
     # -----------------------------
 
     all_reviews = remove_duplicates(
         all_reviews
     )
 
+    product_image = next(
+        (
+            review.get("product_image")
+            for review in all_reviews
+            if review.get("product_image")
+        ),
+        None,
+    )
+
     # -----------------------------
     # SAVE TO POSTGRESQL
     # -----------------------------
 
-    db_result = save_reviews_to_db(
-        all_reviews
-    )
+    if all_reviews:
+
+        db_result = await asyncio.to_thread(
+
+            save_reviews_to_db,
+
+            all_reviews,
+        )
+
+    else:
+
+        db_result = {
+
+            "inserted": 0,
+
+            "duplicates": 0,
+
+            "skipped": 0,
+        }
 
     # -----------------------------
-    # FINAL RESULT
+    # FINAL SUMMARY
     # -----------------------------
 
     print(
@@ -879,16 +1323,15 @@ async def collection_agent(
         f"{db_result['skipped']}"
     )
 
-    # -----------------------------
-    # SOURCE-WISE COUNT
-    # -----------------------------
-
     source_counts = Counter(
 
-        review["source"].lower()
+        str(review["source"]).lower()
 
         for review in all_reviews
+    )
 
+    print(
+        "\n========== SOURCE-WISE REVIEWS =========="
     )
 
     for source, count in source_counts.items():
@@ -896,10 +1339,6 @@ async def collection_agent(
         print(
             f"{source}: {count}"
         )
-
-    # -----------------------------
-    # FAILED URLS
-    # -----------------------------
 
     if failed_urls:
 
@@ -921,11 +1360,7 @@ async def collection_agent(
                 f"Error: {failure['error']}"
             )
 
-            print("-" * 50)
-
-    # -----------------------------
-    # EMPTY URLS
-    # -----------------------------
+            print("-" * 40)
 
     if empty_urls:
 
@@ -936,16 +1371,16 @@ async def collection_agent(
         for item in empty_urls:
 
             print(
-
                 f"{item['website']}: "
-
-                f"{item['url']}"
-
+                f"{item['url']} — "
+                f"{item.get('reason', '')}"
             )
 
     return {
 
         "reviews": all_reviews,
+
+        "product_image": product_image,
 
         "failed_urls": failed_urls,
 
@@ -953,6 +1388,11 @@ async def collection_agent(
 
         "database_result": db_result,
 
+        "discovered_count": len(discovered_products),
+
+        "candidate_count": len(candidates),
+
+        "matched_count": len(matched_candidates),
     }
 
 
@@ -965,18 +1405,13 @@ async def run_collection(
     product_name,
 ):
 
-    discovered_products = (
+    discovered_products = await asyncio.to_thread(
 
-        await asyncio.to_thread(
+        discovery_agent,
 
-            discovery_agent,
+        brand,
 
-            brand,
-
-            product_name,
-
-        )
-
+        product_name,
     )
 
     print(
@@ -991,17 +1426,14 @@ async def run_collection(
         product_name=product_name,
 
         discovered_products=discovered_products,
-
     )
 
 
 # -----------------------------
-# MAIN
+# STANDALONE TEST
 # -----------------------------
 
 if __name__ == "__main__":
-
-    # Initialize PostgreSQL tables
 
     init_db()
 
@@ -1020,7 +1452,6 @@ if __name__ == "__main__":
             brand,
 
             product_name,
-
         )
 
     )

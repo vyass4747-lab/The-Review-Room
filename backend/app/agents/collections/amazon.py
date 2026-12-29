@@ -3,6 +3,7 @@ import re
 from playwright.async_api import async_playwright
 
 from .common import (
+    get_product_image,
     launch,
     make_review,
     extract_variant,
@@ -67,6 +68,8 @@ async def collect_reviews(
             product_quantity = extract_quantity(
                 product_title
             )
+
+            product_image = await get_product_image(page)
 
             print(f"Amazon ASIN: {asin}")
             print(
@@ -167,6 +170,9 @@ async def collect_reviews(
 
                 if not review:
                     continue
+
+                if product_image:
+                    review["product_image"] = product_image
 
                 if review["review_id"] in seen_ids:
                     continue

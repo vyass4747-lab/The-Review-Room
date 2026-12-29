@@ -20,6 +20,54 @@ REVIEW_FIELDS = [
 ]
 
 
+async def get_product_image(page):
+    for selector in (
+        'meta[property="og:image"]',
+        'meta[name="twitter:image"]',
+    ):
+        try:
+            element = page.locator(selector).first
+
+            if await element.count():
+                image_url = (
+                    await element.get_attribute("content")
+                    or ""
+                ).strip()
+
+                if image_url:
+                    return image_url
+        except Exception:
+            continue
+
+    for selector in (
+        "#landingImage",
+        "#imgBlkFront",
+        'img[src*="rukminim"]',
+        'img[src*="m.media-amazon"]',
+        'img[src*="nyka"]',
+        'img[src*="purplle"]',
+        'img[src*="myntra"]',
+    ):
+        try:
+            element = page.locator(selector).first
+
+            if await element.count():
+                image_url = (
+                    await element.get_attribute("src")
+                    or await element.get_attribute(
+                        "data-src"
+                    )
+                    or ""
+                ).strip()
+
+                if image_url:
+                    return image_url
+        except Exception:
+            continue
+
+    return None
+
+
 def clean_text(value):
     if value is None:
         return ""

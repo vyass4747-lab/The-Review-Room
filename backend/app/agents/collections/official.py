@@ -19,6 +19,8 @@ from app.agents.collections.llm_extractor import (
     collect_with_llm,
 )
 
+from app.agents.collections.common import get_product_image
+
 
 def extract_variant(product_name):
 
@@ -202,6 +204,8 @@ async def collect_official(
                 4000
             )
 
+            product_image = await get_product_image(page)
+
             provider = (
                 await detect_review_provider(
                     page
@@ -240,6 +244,10 @@ async def collect_official(
                 product_url=product_url,
                 raw_reviews=raw_reviews,
             )
+
+            if product_image:
+                for review in reviews:
+                    review["product_image"] = product_image
 
             print(
                 f"[Official] "

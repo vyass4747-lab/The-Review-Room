@@ -4,6 +4,7 @@ from datetime import (
     datetime,
 )
 
+from sqlalchemy import select, tuple_
 from sqlalchemy.dialects.postgresql import insert
 
 from app.database.connection import SessionLocal
@@ -150,7 +151,10 @@ def save_reviews_to_db(reviews):
         "inserted": 0,
         "duplicates": 0,
         "skipped": 0,
+        "saved_review_ids": [],
     }
+
+    review_keys = []
 
     with SessionLocal.begin() as session:
 
@@ -184,6 +188,13 @@ def save_reviews_to_db(reviews):
                 counts["skipped"] += 1
 
                 continue
+
+            review_keys.append(
+                (
+                    source,
+                    review_id,
+                )
+            )
 
             brand_key = normalize_key(
                 brand
@@ -280,6 +291,35 @@ def save_reviews_to_db(reviews):
             else:
 
                 counts["inserted"] += 1
+
+        if review_keys:
+            saved_ids = []
+
+            for start in range(
+                0,
+                len(review_keys),
+                200,
+            ):
+                chunk = review_keys[
+                    start:start + 200
+                ]
+
+                statement = select(
+                    Review.id
+                ).where(
+                    tuple_(
+                        Review.source,
+                        Review.external_review_id,
+                    ).in_(chunk)
+                )
+
+                saved_ids.extend(
+                    session.execute(
+                        statement
+                    ).scalars().all()
+                )
+
+            counts["saved_review_ids"] = saved_ids
 
     # SessionLocal.begin()
     # automatically commits successful operations

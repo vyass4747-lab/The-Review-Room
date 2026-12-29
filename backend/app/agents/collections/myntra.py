@@ -4,6 +4,8 @@ from urllib.parse import urlparse, urljoin
 
 from playwright.async_api import async_playwright
 
+from app.agents.collections.common import get_product_image
+
 
 def extract_product_id(url):
     """
@@ -261,6 +263,8 @@ async def collect_myntra(
                     f"{response.status}"
                 )
 
+            product_image = await get_product_image(page)
+
             if response and response.status >= 400:
                 print("[Myntra] Review page unavailable")
                 return []
@@ -360,6 +364,9 @@ async def collect_myntra(
                         "verified_purchase": None,
                         "source_url": product_url
                     }
+
+                    if product_image:
+                        review["product_image"] = product_image
 
                     all_reviews.append(review)
                     page_reviews += 1

@@ -8,6 +8,7 @@ from urllib.parse import (
 from playwright.async_api import async_playwright
 
 from .common import (
+    get_product_image,
     launch,
     make_review,
     extract_variant,
@@ -106,6 +107,8 @@ async def collect_reviews(
                 timeout=60000,
             )
 
+            product_image = await get_product_image(page)
+
             reviews = []
             seen_ids = set()
 
@@ -178,6 +181,9 @@ async def collect_reviews(
 
                     if not review:
                         continue
+
+                    if product_image:
+                        review["product_image"] = product_image
 
                     if (
                         review["review_id"]
