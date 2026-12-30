@@ -42,12 +42,12 @@ async def collect_reviews(
             await page.goto(
                 review_url,
                 wait_until="domcontentloaded",
-                timeout=60000,
+                timeout=20000,
             )
 
             product_image = await get_product_image(page)
 
-            await page.wait_for_timeout(5000)
+            await page.wait_for_timeout(1500)
 
             cards = page.locator(
                 "div.review-box"

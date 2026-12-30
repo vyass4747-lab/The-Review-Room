@@ -83,6 +83,12 @@ def ask_groq_json(system_prompt, user_prompt, max_tokens=6000):
                     "Groq did not return valid JSON"
                 ) from exc
 
+        except Exception as exc:
+            if attempt == 2:
+                raise RuntimeError(
+                    f"Groq request failed: {type(exc).__name__}: {exc}"
+                ) from exc
+
         time.sleep(2 ** (attempt + 1))
 
     raise RuntimeError("Unable to get Groq response")

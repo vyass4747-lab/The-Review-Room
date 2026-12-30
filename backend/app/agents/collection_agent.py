@@ -3,6 +3,7 @@ import json
 import os
 import re
 import time
+import traceback
 from difflib import SequenceMatcher
 
 from collections import Counter, defaultdict
@@ -27,6 +28,7 @@ from app.agents.discovery_agent import discovery_agent
 from app.agents.collections.common import (
     extract_quantity,
     extract_variant,
+    launch,
 )
 
 from app.agents.collections.amazon import (
@@ -67,15 +69,15 @@ COLLECTORS = {
 
 
 MAX_PARALLEL_SITES = int(
-    os.getenv("COLLECTION_WORKERS", "3")
+    os.getenv("COLLECTION_WORKERS", "5")
 )
 
 MAX_URLS_PER_SITE = int(
-    os.getenv("COLLECTION_MAX_URLS_PER_SITE", "2")
+    os.getenv("COLLECTION_MAX_URLS_PER_SITE", "1")
 )
 
 MAX_REVIEW_PAGES = int(
-    os.getenv("COLLECTION_MAX_PAGES", "2")
+    os.getenv("COLLECTION_MAX_PAGES", "1")
 )
 
 IDENTITY_STOP_WORDS = {
@@ -641,18 +643,11 @@ async def extract_official_product_links(
 
     async with async_playwright() as playwright:
 
-        browser = await playwright.chromium.launch(
-
-            headless=True,
-
-            args=[
-                "--disable-http2",
-            ],
+        browser, context, page = await launch(
+            playwright
         )
 
         try:
-
-            page = await browser.new_page()
 
             await page.goto(
 
@@ -1000,6 +995,8 @@ async def collect_from_website(
 
                     except Exception as error:
 
+                        traceback.print_exc()
+
                         failed_urls.append(
 
                             {
@@ -1018,6 +1015,8 @@ async def collect_from_website(
                         )
 
             except Exception as error:
+
+                traceback.print_exc()
 
                 failed_urls.append(
 
@@ -1217,14 +1216,16 @@ async def collection_agent(
 
     empty_urls = []
 
-    for result in site_results:
+    for website, result in zip(grouped_candidates, site_results):
 
         if isinstance(result, Exception):
+
+            traceback.print_exception(type(result), result, result.__traceback__)
 
             failed_urls.append(
 
                 {
-                    "website": "unknown",
+                    "website": website,
 
                     "url": "",
 
@@ -1405,6 +1406,8 @@ async def run_collection(
     product_name,
 ):
 
+    discovery_started = time.perf_counter()
+
     discovered_products = await asyncio.to_thread(
 
         discovery_agent,
@@ -1415,11 +1418,18 @@ async def run_collection(
     )
 
     print(
+        f"[Discovery] Duration: "
+        f"{round(time.perf_counter() - discovery_started, 2)}s"
+    )
+
+    print(
         f"\nDiscovered URLs: "
         f"{len(discovered_products)}"
     )
 
-    return await collection_agent(
+    collection_started = time.perf_counter()
+
+    result = await collection_agent(
 
         brand=brand,
 
@@ -1427,6 +1437,13 @@ async def run_collection(
 
         discovered_products=discovered_products,
     )
+
+    print(
+        f"[Collection] Duration: "
+        f"{round(time.perf_counter() - collection_started, 2)}s"
+    )
+
+    return result
 
 
 # -----------------------------

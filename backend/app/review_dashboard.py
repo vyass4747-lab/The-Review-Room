@@ -862,6 +862,13 @@ async def analyze_product_dashboard(
                     or None
                 ),
 
+                "product_image_url": (
+                    (collection_result or {}).get(
+                        "product_image"
+                    )
+                    or None
+                ),
+
                 "canonical_name": resolution[
                     "canonical_name"
                 ],

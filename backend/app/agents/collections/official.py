@@ -20,6 +20,7 @@ from app.agents.collections.llm_extractor import (
 )
 
 from app.agents.collections.common import get_product_image
+from app.agents.collections.common import launch
 
 
 def extract_variant(product_name):
@@ -181,27 +182,20 @@ async def collect_official(
 
     async with async_playwright() as playwright:
 
-        browser = await playwright.chromium.launch(
-            headless=False,
-            args=[
-                "--disable-http2",
-            ],
+        browser, context, page = await launch(
+            playwright
         )
-
-        context = await browser.new_context()
-
-        page = await context.new_page()
 
         try:
 
             await page.goto(
                 product_url,
                 wait_until="domcontentloaded",
-                timeout=60000,
+                timeout=20000,
             )
 
             await page.wait_for_timeout(
-                4000
+                1500
             )
 
             product_image = await get_product_image(page)

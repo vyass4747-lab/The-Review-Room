@@ -104,7 +104,7 @@ async def collect_reviews(
             await page.goto(
                 product_url,
                 wait_until="domcontentloaded",
-                timeout=60000,
+                timeout=20000,
             )
 
             product_image = await get_product_image(page)
@@ -134,7 +134,7 @@ async def collect_reviews(
                         "referer": product_url,
                         "accept": "application/json",
                     },
-                    timeout=30000,
+                    timeout=20000,
                 )
 
                 if not response.ok:

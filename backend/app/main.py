@@ -9,6 +9,10 @@ from app.review_dashboard import (
 app = FastAPI()
 app.include_router(review_dashboard_router)
 
+@app.get("/health")
+def health():
+    return {"status": "ok"}
+
 from fastapi.middleware.cors import CORSMiddleware
 
 

@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import "./App.css";
 
 const API_URL =
@@ -997,6 +997,8 @@ function LoadingDashboard({ brand, product }) {
 
 function App() {
 
+  const analysisInFlight = useRef(false);
+
   const [brand, setBrand] = useState("");
 
   const [productName, setProductName] = useState("");
@@ -1165,6 +1167,10 @@ function App() {
 
     event?.preventDefault();
 
+    if (analysisInFlight.current) {
+      return;
+    }
+
     const requestedBrand = example
       ? "Minimalist"
       : brand.trim();
@@ -1182,6 +1188,8 @@ function App() {
 
       return;
     }
+
+    analysisInFlight.current = true;
 
 
     if (example) {
@@ -1296,6 +1304,7 @@ function App() {
 
     } finally {
 
+      analysisInFlight.current = false;
       setLoading(false);
     }
   }
@@ -1562,11 +1571,11 @@ function App() {
 
                 <div className="product-header">
 
-                  {data.product.image_url && (
+                  {(data.product.product_image_url || data.product.image_url) && (
                     <div className="product-image-wrap">
                       <img
                         className="product-image"
-                        src={data.product.image_url}
+                        src={data.product.product_image_url || data.product.image_url}
                         alt={`${data.product.canonical_name} product`}
                         referrerPolicy="no-referrer"
                       />

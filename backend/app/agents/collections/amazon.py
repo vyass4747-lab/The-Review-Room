@@ -51,10 +51,10 @@ async def collect_reviews(
             await page.goto(
                 url,
                 wait_until="domcontentloaded",
-                timeout=60000,
+                timeout=20000,
             )
 
-            await page.wait_for_timeout(4000)
+            await page.wait_for_timeout(1500)
 
             product_title = await get_text(
                 page,

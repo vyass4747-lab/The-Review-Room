@@ -1,5 +1,9 @@
-import re
 import hashlib
+import json
+import os
+import re
+
+from urllib.parse import urljoin
 
 from bs4 import BeautifulSoup
 
@@ -21,6 +25,35 @@ REVIEW_FIELDS = [
 
 
 async def get_product_image(page):
+    def is_usable_image(image_url):
+        if not image_url:
+            return False
+
+        normalized = str(image_url).strip().lower()
+        blocked_markers = (
+            "logo",
+            "placeholder",
+            "sprite",
+            "icon",
+            "banner",
+        )
+
+        return (
+            normalized.startswith(("http://", "https://", "//", "/"))
+            and not any(
+                marker in normalized
+                for marker in blocked_markers
+            )
+        )
+
+    def resolve_image(image_url):
+        image_url = str(image_url or "").strip()
+
+        if not is_usable_image(image_url):
+            return None
+
+        return urljoin(page.url, image_url)
+
     for selector in (
         'meta[property="og:image"]',
         'meta[name="twitter:image"]',
@@ -34,8 +67,10 @@ async def get_product_image(page):
                     or ""
                 ).strip()
 
-                if image_url:
-                    return image_url
+                resolved = resolve_image(image_url)
+
+                if resolved:
+                    return resolved
         except Exception:
             continue
 
@@ -60,10 +95,62 @@ async def get_product_image(page):
                     or ""
                 ).strip()
 
-                if image_url:
-                    return image_url
+                resolved = resolve_image(image_url)
+
+                if resolved:
+                    return resolved
         except Exception:
             continue
+
+    try:
+        scripts = page.locator(
+            'script[type="application/ld+json"]'
+        )
+
+        for index in range(await scripts.count()):
+            raw_json = await scripts.nth(index).text_content()
+
+            if not raw_json:
+                continue
+
+            try:
+                metadata = json.loads(raw_json)
+            except (TypeError, json.JSONDecodeError):
+                continue
+
+            pending = [metadata]
+
+            while pending:
+                value = pending.pop()
+
+                if isinstance(value, dict):
+                    if str(value.get("@type", "")).lower() in (
+                        "product",
+                        "individualproduct",
+                    ):
+                        image_value = value.get("image")
+
+                        if isinstance(image_value, list):
+                            candidates = image_value
+                        elif isinstance(image_value, dict):
+                            candidates = [
+                                image_value.get("url"),
+                                image_value.get("contentUrl"),
+                            ]
+                        else:
+                            candidates = [image_value]
+
+                        for candidate in candidates:
+                            resolved = resolve_image(candidate)
+
+                            if resolved:
+                                return resolved
+
+                    pending.extend(value.values())
+                elif isinstance(value, list):
+                    pending.extend(value)
+    except Exception:
+        pass
 
     return None
 
@@ -218,8 +305,18 @@ def make_review(
 
 
 async def launch(playwright):
+    headless = os.getenv(
+        "PLAYWRIGHT_HEADLESS",
+        "true",
+    ).strip().lower() not in {
+        "0",
+        "false",
+        "no",
+        "off",
+    }
+
     browser = await playwright.chromium.launch(
-        headless=False,
+        headless=headless,
         args=["--disable-http2"],
     )
 

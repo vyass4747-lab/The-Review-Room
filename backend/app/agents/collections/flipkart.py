@@ -83,7 +83,7 @@ async def resolve_product(page, product_url):
     await page.goto(
         product_url,
         wait_until="domcontentloaded",
-        timeout=60000,
+        timeout=20000,
     )
 
     final_url = page.url
@@ -190,7 +190,7 @@ async def collect_reviews(
                 response = await page.goto(
                     url,
                     wait_until="commit",
-                    timeout=60000,
+                    timeout=20000,
                 )
 
                 if not response:

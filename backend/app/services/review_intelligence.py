@@ -182,6 +182,48 @@ def local_review_analysis(reviews):
         reverse=True,
     )
 
+    strongest_features = [
+        item["name"]
+        for item in feature_list
+        if item["positive"] > item["negative"]
+    ][:4]
+
+    complaint_features = [
+        item["name"]
+        for item in feature_list
+        if item["negative"] > 0
+    ][:4]
+
+    representative_quotes = [
+        str(review.get("text") or "").strip()
+        for review in reviews
+        if str(review.get("text") or "").strip()
+    ][:3]
+
+    if strongest_features:
+        strengths_text = (
+            "Customers most often described positive experiences with "
+            + ", ".join(strongest_features)
+            + "."
+        )
+    else:
+        strengths_text = (
+            "The written reviews do not show a recurring positive "
+            "feature pattern."
+        )
+
+    if complaint_features:
+        complaints_text = (
+            "Recurring concerns in the written reviews include "
+            + ", ".join(complaint_features)
+            + "."
+        )
+    else:
+        complaints_text = (
+            "No recurring complaint feature was identified in the "
+            "available written reviews."
+        )
+
     sentiment_counts = Counter(
         item["sentiment"]
         for item in results
@@ -222,18 +264,24 @@ def local_review_analysis(reviews):
         ),
         "summary": {
             "executive_summary": (
-                "Groq analysis is temporarily unavailable. "
-                "This assessment uses deterministic "
-                "review-text analysis only."
+                f"Deterministic review-text assessment of "
+                f"{len(results)} collected reviews. "
+                f"{strengths_text} {complaints_text}"
             ),
             "verdict": verdict,
             "recommendation": (
-                "Review the actual customer feedback below "
-                "before making a purchase decision."
+                "Review the actual customer feedback and feature "
+                "mentions below before making a purchase decision."
             ),
             "buying_considerations": [
-                "Groq-derived feature summaries are temporarily unavailable.",
-                f"{len(results)} genuine collected reviews were analyzed.",
+                strengths_text,
+                complaints_text,
+                "This is a deterministic fallback based only on "
+                "the supplied customer review text.",
+                *[
+                    f"Customer feedback: {quote[:180]}"
+                    for quote in representative_quotes
+                ],
             ],
         },
         "analysis_method": "deterministic_review_text_fallback",
@@ -761,18 +809,30 @@ def analyze_reviews(reviews):
             },
         }
 
+    local = local_review_analysis(written_reviews)
+
     try:
-        return analyze_reviews_with_groq(
-            written_reviews,
-            reviews,
-        )
-    except RuntimeError as error:
-        print(
-            f"[Review Intelligence] Groq unavailable "
-            f"({error}); using deterministic review-text fallback."
+        summary = generate_final_summary(
+            total_reviews=len(reviews),
+            results=local["results"],
+            features=local["features"],
         )
 
-        return local_review_analysis(written_reviews)
+        local["summary"] = summary
+        local["analysis_method"] = (
+            "groq_summary_with_deterministic_sentiment"
+        )
+
+        return local
+
+    except Exception as error:
+        print(
+            f"[Review Intelligence] Groq unavailable "
+            f"({type(error).__name__}: {error}); "
+            f"using deterministic review-text fallback."
+        )
+
+        return local
 
 
 def analyze_reviews_with_groq(written_reviews, reviews):

@@ -238,7 +238,7 @@ async def collect_myntra(
     async with async_playwright() as playwright:
 
         browser = await playwright.chromium.launch(
-            headless=False
+            headless=True
         )
 
         try:
@@ -254,7 +254,7 @@ async def collect_myntra(
             response = await page.goto(
                 review_url,
                 wait_until="domcontentloaded",
-                timeout=60000
+                timeout=20000
             )
 
             if response:
@@ -269,7 +269,7 @@ async def collect_myntra(
                 print("[Myntra] Review page unavailable")
                 return []
 
-            await page.wait_for_timeout(3000)
+            await page.wait_for_timeout(1500)
 
             print(f"[Myntra] Final URL: {page.url}")
             print(f"[Myntra] Page title: {await page.title()}")
@@ -400,10 +400,10 @@ async def collect_myntra(
                 await page.goto(
                     next_url,
                     wait_until="domcontentloaded",
-                    timeout=60000
+                    timeout=20000
                 )
 
-                await page.wait_for_timeout(3000)
+                await page.wait_for_timeout(1500)
 
         except Exception as error:
             print(f"[Myntra] Collection error: {error}")
