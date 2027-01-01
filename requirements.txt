@@ -27,10 +27,11 @@ openai
 
 pandas
 numpy
+joblib>=1.4,<2
+scikit-learn>=1.9.0,<1.10
 
 
 
 sqlalchemy
 psycopg2-binary
 alembic
-sqlalchemy

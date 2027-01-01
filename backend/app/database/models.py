@@ -8,6 +8,7 @@ from sqlalchemy import (
     Date,
     DateTime,
     ForeignKey,
+    JSON,
     UniqueConstraint,
     CheckConstraint,
     func,
@@ -56,6 +57,21 @@ class Product(Base):
 
     product_key: Mapped[str] = mapped_column(
         String(500)
+    )
+
+    image_url: Mapped[str | None] = mapped_column(
+        Text,
+        nullable=True,
+    )
+
+    image_source: Mapped[str | None] = mapped_column(
+        String(255),
+        nullable=True,
+    )
+
+    image_status: Mapped[str | None] = mapped_column(
+        String(50),
+        nullable=True,
     )
 
     created_at: Mapped[datetime] = mapped_column(
@@ -139,6 +155,11 @@ class Review(Base):
         Text
     )
 
+    review_images: Mapped[list[str] | None] = mapped_column(
+        JSON,
+        nullable=True,
+    )
+
     collected_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         server_default=func.now(),
@@ -146,4 +167,61 @@ class Review(Base):
 
     product: Mapped["Product"] = relationship(
         back_populates="reviews"
+    )
+
+
+class SocialPost(Base):
+    __tablename__ = "social_posts"
+
+    __table_args__ = (
+        UniqueConstraint(
+            "platform",
+            "external_post_id",
+            name="uq_social_platform_post",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    product_id: Mapped[int] = mapped_column(ForeignKey("products.id"), index=True)
+    platform: Mapped[str] = mapped_column(String(50))
+    external_post_id: Mapped[str] = mapped_column(String(255))
+    post_url: Mapped[str] = mapped_column(Text)
+    title: Mapped[str | None] = mapped_column(Text, nullable=True)
+    original_content: Mapped[str | None] = mapped_column(Text, nullable=True)
+    thumbnail_url: Mapped[str | None] = mapped_column(Text, nullable=True)
+    creator_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    publication_date: Mapped[date | None] = mapped_column(Date, nullable=True)
+    engagement_metrics: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    source_type: Mapped[str] = mapped_column(String(50), default="unclear")
+    product_match_confidence: Mapped[float] = mapped_column(Float)
+    sentiment: Mapped[str | None] = mapped_column(String(50), nullable=True)
+    sentiment_confidence: Mapped[float | None] = mapped_column(Float, nullable=True)
+    collection_status: Mapped[str] = mapped_column(String(50), default="discovered_only")
+    collected_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+    )
+
+
+class SocialComment(Base):
+    __tablename__ = "social_comments"
+
+    __table_args__ = (
+        UniqueConstraint(
+            "post_id",
+            "external_comment_id",
+            name="uq_social_post_comment",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    post_id: Mapped[int] = mapped_column(ForeignKey("social_posts.id"), index=True)
+    external_comment_id: Mapped[str] = mapped_column(String(255))
+    original_content: Mapped[str] = mapped_column(Text)
+    creator_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    publication_date: Mapped[date | None] = mapped_column(Date, nullable=True)
+    sentiment: Mapped[str | None] = mapped_column(String(50), nullable=True)
+    collected_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),
     )

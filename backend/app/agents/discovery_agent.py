@@ -1,3 +1,4 @@
+import hashlib
 import os
 import json
 import re
@@ -59,6 +60,113 @@ def is_marketplace(domain):
     )
 
 
+SOCIAL_DOMAINS = {
+    "instagram.com": "Instagram",
+    "m.instagram.com": "Instagram",
+    "youtube.com": "YouTube",
+    "m.youtube.com": "YouTube",
+    "youtu.be": "YouTube",
+    "x.com": "X (Twitter)",
+    "twitter.com": "X (Twitter)",
+}
+
+
+def _social_platform(url):
+    domain = extract_domain(url)
+    return SOCIAL_DOMAINS.get(domain)
+
+
+def _is_direct_social_content_url(url):
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower().removeprefix("www.")
+    path = parsed.path.lower()
+    if host in {"instagram.com", "m.instagram.com"}:
+        return bool(re.search(r"/(?:p|reel)/[^/]+", path))
+    if host in {"youtube.com", "m.youtube.com"}:
+        return "/watch" in path or "/shorts/" in path or "/live/" in path
+    if host == "youtu.be":
+        return bool(path.strip("/"))
+    if host in {"x.com", "twitter.com"}:
+        return bool(re.search(r"/[^/]+/status/\d+", path))
+    return False
+
+
+def _social_relevance_score(brand, product_name, result):
+    brand_tokens = {
+        token for token in re.findall(r"[a-z0-9]+", str(brand).casefold())
+        if len(token) >= 3
+    }
+    product_tokens = {
+        token for token in re.findall(r"[a-z0-9]+", str(product_name).casefold())
+        if len(token) >= 3
+    }
+    searchable = " ".join(
+        [
+            str(result.get("title") or ""),
+            str(result.get("content") or ""),
+            str(result.get("url") or ""),
+        ]
+    ).casefold()
+    searchable_tokens = set(re.findall(r"[a-z0-9]+", searchable))
+    brand_match = not brand_tokens or bool(brand_tokens.intersection(searchable_tokens))
+    overlap = (
+        len(product_tokens.intersection(searchable_tokens)) / len(product_tokens)
+        if product_tokens
+        else 0.0
+    )
+    if not brand_match:
+        return 0.0
+    return overlap
+
+
+def discover_social_content(brand, product_name, max_results=5):
+    """Discover publicly searchable social posts without scraping restricted pages."""
+    platform_queries = (
+        ("Instagram", f'"{brand}" "{product_name}" Instagram post reel review'),
+        ("YouTube", f'"{brand}" "{product_name}" YouTube review video'),
+        ("X (Twitter)", f'"{brand}" "{product_name}" X post discussion'),
+    )
+    raw_results = []
+    for platform_name, query in platform_queries:
+        platform_results = search_tavily(query, max_results=max_results)
+        for result in platform_results:
+            result["_requested_platform"] = platform_name
+        raw_results.extend(platform_results)
+
+    discovered = []
+    seen = set()
+
+    for result in raw_results:
+        url = str(result.get("url") or "").strip()
+        platform = _social_platform(url)
+        if not platform:
+            platform = result.get("_requested_platform")
+        if not platform or not _is_direct_social_content_url(url) or url in seen:
+            continue
+        score = _social_relevance_score(brand, product_name, result)
+        if score < 0.15:
+            continue
+        seen.add(url)
+        discovered.append(
+            {
+                "platform": platform,
+                "post_url": url,
+                "external_post_id": hashlib.sha256(url.encode("utf-8")).hexdigest(),
+                "title": str(result.get("title") or "").strip(),
+                "content": str(result.get("content") or "").strip(),
+                "creator_name": None,
+                "publication_date": None,
+                "engagement_metrics": {},
+                "source_type": "unclear",
+                "product_match_confidence": round(score, 3),
+                "comments": [],
+                "collection_status": "discovered_only",
+            }
+        )
+
+    return discovered
+
+
 def search_tavily(
     query,
     max_results=3,
@@ -90,6 +198,55 @@ def search_tavily(
         return []
 
 
+NON_OFFICIAL_DOMAINS = (
+    "reddit.com", "youtube.com", "youtu.be", "instagram.com", "facebook.com",
+    "twitter.com", "x.com", "linkedin.com", "pinterest.com", "tiktok.com",
+    "quora.com", "medium.com", "wikipedia.org", "blogspot.com", "wordpress.com",
+    "incidecoder.com", "skinsort.com", "stylecraze.com", "healthline.com",
+    "medicalnewstoday.com", "byrdie.com", "allure.com", "vogue.in", "elle.in",
+    "cosmopolitan.in", "nykaabeautyblog", "amazon.com", "sephora.com", "ulta.com",
+    "bigbasket.com", "blinkit.com", "zepto.com", "swiggy.com", "jiomart.com",
+    "1mg.com", "pharmeasy.in", "apollopharmacy.in", "netmeds.com", "meesho.com",
+    "ajio.com", "tatacliq.com", "snapdeal.com", "firstcry.com", "tira.com",
+    "tirabeauty.com", "smytten.com", "foxy.in", "maccaron.in", "sublime",
+)
+
+BLOG_OR_ARTICLE_PATHS = (
+    "/blog/", "/blogs/", "/article/", "/articles/", "/news/", "/journal/",
+    "/magazine/", "/guide/", "/guides/", "/press/", "/about", "/contact",
+    "/faq", "/privacy", "/terms", "/careers", "/login", "/account", "/cart",
+    "/ingredients/", "/glossary/",
+)
+
+
+def is_non_official_domain(domain):
+    d = str(domain or "").lower().removeprefix("www.")
+    if not d:
+        return True
+    return any(
+        blocked in d or d == blocked or d.endswith("." + blocked)
+        for blocked in NON_OFFICIAL_DOMAINS
+    )
+
+
+def _is_blog_or_info_url(url):
+    path = urlparse(url).path.lower()
+    return any(marker in path for marker in BLOG_OR_ARTICLE_PATHS)
+
+
+def _official_url_priority(candidate):
+    """Lower tuple is higher priority: product page > collection > homepage > other."""
+    url = candidate.get("url") or ""
+    path = urlparse(url).path.lower()
+    if re.search(r"/(?:products?|p|pd|item)/[^/]+", path):
+        return (0, len(path))
+    if "/collections/" in path:
+        return (1, len(path))
+    if path in ("", "/"):
+        return (3, 0)
+    return (2, len(path))
+
+
 def deterministic_official_domains(
     brand,
     candidates,
@@ -99,6 +256,10 @@ def deterministic_official_domains(
         "",
         str(brand).casefold(),
     )
+    brand_tokens = [
+        tok for tok in re.findall(r"[a-z0-9]+", str(brand).casefold())
+        if len(tok) >= 3 and tok not in {"the", "and", "india", "beauty", "skin", "care", "official"}
+    ]
 
     if not brand_compact:
         return set()
@@ -107,13 +268,22 @@ def deterministic_official_domains(
 
     for candidate in candidates:
         domain = extract_domain(candidate["url"])
-        domain_compact = re.sub(
-            r"[^a-z0-9]+",
-            "",
-            domain,
-        )
+        if not domain or is_non_official_domain(domain) or is_marketplace(domain):
+            continue
 
-        if domain_compact.startswith(brand_compact):
+        # Strip TLD and common prefixes like shop./store./get./be.
+        host_label = domain.split(".")[0]
+        host_compact = re.sub(r"[^a-z0-9]+", "", host_label)
+        domain_compact = re.sub(r"[^a-z0-9]+", "", domain)
+
+        # Exact/prefix/brand-prefix matches (handles e.g. beminimalist.co, getwishcare.com, shop.<brand>.in)
+        if (
+            host_compact == brand_compact
+            or domain_compact.startswith(brand_compact)
+            or host_compact in {f"be{brand_compact}", f"get{brand_compact}", f"try{brand_compact}", f"shop{brand_compact}", f"my{brand_compact}", f"the{brand_compact}"}
+            or (brand_compact in host_compact and len(brand_compact) >= 5)
+            or (len(brand_tokens) >= 2 and all(tok in domain_compact for tok in brand_tokens))
+        ):
             verified.add(domain)
 
     return verified
@@ -312,11 +482,21 @@ def discovery_agent(
 
         "query": (
             f"{brand} {product_name} "
-            f"official brand website India "
-            f"buy original product"
+            f"official website product buy India"
         ),
 
-        "max_results": 6,
+        "max_results": 8,
+
+        "include_domains": None,
+    }
+
+    search_tasks["official_product"] = {
+
+        "query": (
+            f'"{brand}" "{product_name}" inurl:products'
+        ),
+
+        "max_results": 5,
 
         "include_domains": None,
     }
@@ -333,7 +513,7 @@ def discovery_agent(
     )
 
     executor = ThreadPoolExecutor(
-        max_workers=6
+        max_workers=7
     )
 
     futures = {
@@ -435,10 +615,12 @@ def discovery_agent(
     # OFFICIAL WEBSITE CANDIDATES
     # -----------------------------
 
-    for result in search_results.get(
-        "official",
-        []
-    ):
+    raw_official_results = (
+        list(search_results.get("official_product", []))
+        + list(search_results.get("official", []))
+    )
+
+    for result in raw_official_results:
 
         url = result.get("url")
 
@@ -453,7 +635,11 @@ def discovery_agent(
         if not domain:
             continue
 
-        if is_marketplace(domain):
+        if is_marketplace(domain) or is_non_official_domain(domain):
+            continue
+
+        if _is_blog_or_info_url(url):
+            print(f"Skipping official blog/info URL: {url}")
             continue
 
         seen_urls.add(url)
@@ -479,8 +665,11 @@ def discovery_agent(
         )
 
         print(
-            f"Official candidate: {domain}"
+            f"Official candidate: {domain} ({url})"
         )
+
+    # Prefer direct product pages ahead of collection pages and homepages.
+    official_candidates.sort(key=_official_url_priority)
 
     deterministic_domains = deterministic_official_domains(
         brand,

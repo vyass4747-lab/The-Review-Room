@@ -10,11 +10,35 @@ from urllib.parse import (
 from playwright.async_api import async_playwright
 
 from .common import (
+    extract_review_images,
     get_product_image,
     launch,
     make_review,
     extract_variant,
 )
+
+
+def extract_flipkart_review_images(item, source_url):
+    """Extract customer-uploaded review photo URLs from Flipkart ProductReviewValue JSON."""
+    raw_images = item.get("images") or []
+    urls = []
+    if isinstance(raw_images, list):
+        for img in raw_images:
+            raw_url = None
+            if isinstance(img, dict):
+                raw_url = img.get("imageURL") or img.get("imageUrl") or img.get("url")
+            elif isinstance(img, str):
+                raw_url = img
+            if raw_url:
+                # Flipkart CDN template tokens like `{@width}`, `{@height}`, `{@quality}`
+                raw_url = (
+                    str(raw_url)
+                    .replace("{@width}", "600")
+                    .replace("{@height}", "600")
+                    .replace("{@quality}", "70")
+                )
+                urls.append(raw_url)
+    return extract_review_images(urls, base_url=source_url)
 
 
 def walk(value):
@@ -125,7 +149,11 @@ async def collect_reviews(
                 product_url,
             )
 
-            product_image = await get_product_image(page)
+            product_image = await get_product_image(
+                page,
+                product_name=product_name,
+                source_type="marketplace",
+            )
 
             parsed = urlparse(resolved_url)
 
@@ -245,6 +273,7 @@ async def collect_reviews(
                             )
                         ),
                         variant_value=product_variant,
+                        review_images=extract_flipkart_review_images(item, resolved_url),
                     )
 
                     if not review:
@@ -252,6 +281,7 @@ async def collect_reviews(
 
                     if product_image:
                         review["product_image"] = product_image
+                        review["product_image_source"] = "flipkart.com"
 
                     if (
                         review["review_id"]

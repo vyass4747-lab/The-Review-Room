@@ -1,12 +1,14 @@
 import re
 
 from difflib import SequenceMatcher
+from urllib.parse import urlparse
 
 from sqlalchemy import (
     select,
     or_,
     func,
     tuple_,
+    inspect,
 )
 
 from sqlalchemy.orm import sessionmaker
@@ -248,6 +250,47 @@ def shortlist_candidates(
     return candidates[:30]
 
 
+def _has_compatible_alias_tokens(requested_name, candidate_name):
+    """Return True when candidate shares the same core product identity allowing minor typos."""
+    requested_tokens = [
+        tok for tok in get_tokens(requested_name)
+        if tok not in {"for", "and", "the", "with", "of", "in", "to"}
+    ]
+    candidate_tokens = [
+        tok for tok in get_tokens(candidate_name)
+        if tok not in {"for", "and", "the", "with", "of", "in", "to"}
+    ]
+    if not requested_tokens or not candidate_tokens:
+        return False
+
+    matched_req = 0
+    for r_tok in requested_tokens:
+        if r_tok in candidate_tokens:
+            matched_req += 1
+            continue
+        # Tolerate minor spelling typos (e.g. "vitamic" vs "vitamin" -> ratio 0.857)
+        if len(r_tok) >= 4 and any(
+            len(c_tok) >= 4 and SequenceMatcher(None, r_tok, c_tok).ratio() >= 0.80
+            for c_tok in candidate_tokens
+        ):
+            matched_req += 1
+
+    coverage = matched_req / len(requested_tokens)
+    reverse_matched = 0
+    for c_tok in candidate_tokens:
+        if c_tok in requested_tokens:
+            reverse_matched += 1
+            continue
+        if len(c_tok) >= 4 and any(
+            len(r_tok) >= 4 and SequenceMatcher(None, c_tok, r_tok).ratio() >= 0.80
+            for r_tok in requested_tokens
+        ):
+            reverse_matched += 1
+    reverse_coverage = reverse_matched / len(candidate_tokens)
+
+    return coverage >= 0.75 and reverse_coverage >= 0.75
+
+
 def deterministic_product_matches(
     product_name,
     candidates,
@@ -280,7 +323,9 @@ def deterministic_product_matches(
             candidate_name,
         )
 
-        if score >= 0.72:
+        # Accept strong overall similarity OR high typo-tolerant token coverage
+        # (fixes Minimalist "10% vitamin c serum" + typo alias "vitamic C serum 10%").
+        if score >= 0.72 or _has_compatible_alias_tokens(product_name, candidate_name):
             matches.append(
                 {
                     **candidate,
@@ -289,6 +334,39 @@ def deterministic_product_matches(
             )
 
     return matches
+
+
+def _has_ambiguous_sibling_candidates(product_name, candidates, selected_ids):
+    """Detect other same-brand candidates that could be legitimate aliases/typos."""
+    requested_variant = extract_variant(product_name)
+    requested_quantity = extract_quantity(product_name)
+    req_tokens = {
+        tok for tok in get_tokens(product_name)
+        if tok not in {"for", "and", "the", "with", "of", "in", "to"}
+    }
+    if not req_tokens:
+        return False
+
+    for candidate in candidates:
+        if candidate["id"] in selected_ids:
+            continue
+        candidate_name = candidate.get("name", "")
+        cand_variant = extract_variant(candidate_name)
+        cand_quantity = extract_quantity(candidate_name)
+        if requested_variant and cand_variant and requested_variant != cand_variant:
+            continue
+        if requested_quantity and cand_quantity and requested_quantity != cand_quantity:
+            continue
+        cand_tokens = {
+            tok for tok in get_tokens(candidate_name)
+            if tok not in {"for", "and", "the", "with", "of", "in", "to"}
+        }
+        if not cand_tokens:
+            continue
+        overlap = len(req_tokens & cand_tokens) / max(len(req_tokens), 1)
+        if overlap >= 0.50:
+            return True
+    return False
 
 
 # -----------------------------
@@ -353,26 +431,38 @@ def resolve_product(
     if exact_ids:
         deterministic_ids.update(exact_ids)
 
-    if deterministic_ids and len(deterministic_ids) == 1:
+    if deterministic_ids and not _has_ambiguous_sibling_candidates(
+        product_name,
+        candidates,
+        deterministic_ids,
+    ):
         matched = [
             item
             for item in candidates
             if item["id"] in deterministic_ids
         ]
+        canonical = next(
+            (item for item in matched if item["id"] in exact_ids),
+            matched[0],
+        )
 
         return {
-            "canonical_name": matched[0]["name"],
+            "canonical_name": canonical["name"],
             "matched_product_ids": [
-                matched[0]["id"]
+                item["id"] for item in matched
             ],
             "matched_products": [
                 {
-                    "id": matched[0]["id"],
-                    "name": matched[0]["name"],
+                    "id": item["id"],
+                    "name": item["name"],
                 }
+                for item in matched
             ],
             "reason": (
-                "Safe deterministic product identity match."
+                "Safe deterministic product identity match "
+                "(including compatible typo/word-order aliases)."
+                if len(matched) > 1
+                else "Safe deterministic product identity match."
             ),
         }
 
@@ -483,9 +573,9 @@ Candidate products:
             f"{error}"
         )
 
-        # If an exact product exists, retain it.
-
-        if exact_ids:
+        # Fallback to deterministic matches + exact IDs when Groq is unavailable.
+        fallback_ids = set(exact_ids) | {item["id"] for item in deterministic_matches}
+        if fallback_ids:
 
             matched = [
 
@@ -493,14 +583,18 @@ Candidate products:
 
                 for item in candidates
 
-                if item["id"] in exact_ids
+                if item["id"] in fallback_ids
             ]
+            canonical = next(
+                (item for item in matched if item["id"] in exact_ids),
+                matched[0],
+            )
 
             return {
 
-                "canonical_name": matched[0]["name"],
+                "canonical_name": canonical["name"],
 
-                "matched_product_ids": exact_ids,
+                "matched_product_ids": [item["id"] for item in matched],
 
                 "matched_products": [
 
@@ -515,7 +609,7 @@ Candidate products:
                 ],
 
                 "reason": (
-                    "Exact database match. "
+                    "Deterministic database match (including compatible aliases). "
                     "Groq alias matching unavailable."
                 ),
             }
@@ -697,6 +791,12 @@ def serialize_review(
     review,
     product,
 ):
+    raw_images = getattr(review, "review_images", None)
+    review_images = (
+        [str(url).strip() for url in raw_images if str(url or "").strip()]
+        if isinstance(raw_images, list)
+        else []
+    )
 
     return {
 
@@ -707,6 +807,10 @@ def serialize_review(
         "product_id": product.id,
 
         "product_name": product.product_name,
+
+        "product_image_url": getattr(product, "image_url", None),
+
+        "product_image_source": getattr(product, "image_source", None),
 
         "source": review.source or "unknown",
 
@@ -728,7 +832,84 @@ def serialize_review(
         ),
 
         "source_url": review.source_url,
+
+        "review_images": review_images,
     }
+
+
+_SCHEMA_WARNING_LOGGED = False
+
+
+def _safe_fetch_review_rows(db, where_clause):
+    """Query reviews & products safely even if optional image columns aren't migrated yet."""
+    global _SCHEMA_WARNING_LOGGED
+    try:
+        conn = db.connection()
+        insp = inspect(conn)
+        p_cols = {c["name"] for c in insp.get_columns("products")}
+        r_cols = {c["name"] for c in insp.get_columns("reviews")}
+        if {"image_url", "image_source", "image_status"}.issubset(p_cols) and "review_images" in r_cols:
+            stmt = (
+                select(Review, Product)
+                .join(Product, Review.product_id == Product.id)
+                .where(where_clause)
+                .order_by(Review.id)
+            )
+            return db.execute(stmt).all()
+        if not _SCHEMA_WARNING_LOGGED:
+            _SCHEMA_WARNING_LOGGED = True
+            print(
+                "[Database] WARNING: Optional image columns (products.image_url, reviews.review_images) "
+                "are NOT present yet. Run backend/sql/001_add_product_and_review_images.sql to enable "
+                "persistent official & customer-uploaded images."
+            )
+    except Exception:
+        pass
+
+    # Fallback selecting only baseline pre-migration columns
+    stmt = (
+        select(
+            Review.id,
+            Review.product_id,
+            Review.source,
+            Review.variant,
+            Review.rating,
+            Review.review_title,
+            Review.review_text,
+            Review.verified_purchase,
+            Review.source_url,
+            Product.id.label("p_id"),
+            Product.brand.label("p_brand"),
+            Product.product_name.label("p_name"),
+        )
+        .join(Product, Review.product_id == Product.id)
+        .where(where_clause)
+        .order_by(Review.id)
+    )
+    from types import SimpleNamespace
+    rows = []
+    for row in db.execute(stmt).all():
+        r_obj = SimpleNamespace(
+            id=row.id,
+            product_id=row.product_id,
+            source=row.source,
+            variant=row.variant,
+            rating=row.rating,
+            review_title=row.review_title,
+            review_text=row.review_text,
+            verified_purchase=row.verified_purchase,
+            source_url=row.source_url,
+            review_images=[],
+        )
+        p_obj = SimpleNamespace(
+            id=row.p_id,
+            brand=row.p_brand,
+            product_name=row.p_name,
+            image_url=None,
+            image_source=None,
+        )
+        rows.append((r_obj, p_obj))
+    return rows
 
 
 # -----------------------------
@@ -742,33 +923,10 @@ def fetch_reviews(product_ids):
 
     with SessionLocal() as db:
 
-        statement = (
-
-            select(
-                Review,
-                Product,
-            )
-
-            .join(
-
-                Product,
-
-                Review.product_id == Product.id,
-            )
-
-            .where(
-
-                Product.id.in_(product_ids)
-            )
-
-            .order_by(
-                Review.id
-            )
+        rows = _safe_fetch_review_rows(
+            db,
+            Product.id.in_(product_ids),
         )
-
-        rows = db.execute(
-            statement
-        ).all()
 
         return [
 
@@ -890,24 +1048,10 @@ def fetch_collected_reviews(
             ]
 
             if ids:
-                statement = (
-                    select(
-                        Review,
-                        Product,
-                    )
-                    .join(
-                        Product,
-                        Review.product_id == Product.id,
-                    )
-                    .where(
-                        Review.id.in_(ids)
-                    )
-                    .order_by(
-                        Review.id
-                    )
+                rows = _safe_fetch_review_rows(
+                    db,
+                    Review.id.in_(ids),
                 )
-
-                rows = db.execute(statement).all()
 
                 for review, product in rows:
                     if normalize_brand(
@@ -952,40 +1096,13 @@ def fetch_collected_reviews(
                 start:start + 200
             ]
 
-            statement = (
-
-                select(
-                    Review,
-                    Product,
-                )
-
-                .join(
-
-                    Product,
-
-                    Review.product_id
-                    == Product.id,
-                )
-
-                .where(
-
-                    tuple_(
-
-                        Review.source,
-
-                        Review.external_review_id,
-
-                    ).in_(chunk)
-                )
-
-                .order_by(
-                    Review.id
-                )
+            rows = _safe_fetch_review_rows(
+                db,
+                tuple_(
+                    Review.source,
+                    Review.external_review_id,
+                ).in_(chunk),
             )
-
-            rows = db.execute(
-                statement
-            ).all()
 
             for review, product in rows:
 
@@ -1087,3 +1204,83 @@ def resolve_and_fetch(
     )
 
     return resolution, reviews
+
+
+def resolve_url_from_database(product_url):
+    """Resolve a user-provided product URL from baseline DB columns only.
+
+    CRITICAL: Never uses `db.query(Product)` directly because unmigrated DBs
+    would fail with UndefinedColumn on optional image_url/image_source columns.
+    """
+    normalized = str(product_url or "").strip().casefold()
+
+    if not normalized:
+        return None
+
+    from app.services.product_url import extract_platform_product_id, normalize_product_url
+
+    try:
+        canonical_url = normalize_product_url(product_url)
+    except Exception:
+        canonical_url = product_url
+
+    platform, identifier = extract_platform_product_id(canonical_url)
+
+    if not identifier:
+        identifier = urlparse(canonical_url).path.rstrip("/").split("/")[-1]
+
+    row = None
+    try:
+        with SessionLocal() as db:
+            exact_stmt = (
+                select(
+                    Product.id,
+                    Product.brand,
+                    Product.product_name,
+                )
+                .join(Review, Review.product_id == Product.id)
+                .where(Review.source_url.ilike(normalized))
+                .limit(1)
+            )
+            row = db.execute(exact_stmt).first()
+
+            if row is None and canonical_url.casefold() != normalized:
+                canon_stmt = (
+                    select(
+                        Product.id,
+                        Product.brand,
+                        Product.product_name,
+                    )
+                    .join(Review, Review.product_id == Product.id)
+                    .where(Review.source_url.ilike(f"%{canonical_url.casefold().rstrip('/')}%"))
+                    .limit(1)
+                )
+                row = db.execute(canon_stmt).first()
+
+            if row is None and identifier and len(identifier) >= 4:
+                id_stmt = (
+                    select(
+                        Product.id,
+                        Product.brand,
+                        Product.product_name,
+                    )
+                    .join(Review, Review.product_id == Product.id)
+                    .where(Review.source_url.ilike(f"%{identifier}%"))
+                    .limit(1)
+                )
+                row = db.execute(id_stmt).first()
+    except Exception as exc:
+        print(f"[Resolver] URL database lookup failed (non-fatal): {type(exc).__name__}: {exc}")
+        return None
+
+    if not row:
+        return None
+
+    return {
+        "brand": row.brand,
+        "product_name": row.product_name,
+        "normalized_url": canonical_url,
+        "source_domain": urlparse(canonical_url).hostname or "",
+        "platform": platform,
+        "platform_product_id": identifier,
+    }

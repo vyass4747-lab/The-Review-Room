@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import "./App.css";
 
 const API_URL =
@@ -20,6 +20,7 @@ const NAV_ITEMS = [
   { id: "features", icon: "layers", label: "Feature intelligence" },
   { id: "pros-cons", icon: "activity", label: "Pros & cons" },
   { id: "voice", icon: "message", label: "Customer voice" },
+  { id: "social", icon: "globe", label: "Social media" },
   { id: "verdict", icon: "sparkles", label: "AI verdict" },
   { id: "reviews", icon: "search", label: "Review explorer" },
 ];
@@ -92,6 +93,13 @@ function Icon({ name, size = 20 }) {
 
     sparkles: (
       <path d="m12 3 1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3ZM5 15l1 3 3 1-3 1-1 3-1-3-3-1 3-1 1-3ZM19 13l.8 2.2L22 16l-2.2.8L19 19l-.8-2.2L16 16l2.2-.8L19 13Z" />
+    ),
+
+    link: (
+      <>
+        <path d="M10 13a5 5 0 0 0 7.1.1l2-2a5 5 0 0 0-7.1-7.1l-1.1 1.1" />
+        <path d="M14 11a5 5 0 0 0-7.1-.1l-2 2A5 5 0 0 0 12 20l1.1-1.1" />
+      </>
     ),
 
     search: (
@@ -637,7 +645,9 @@ function InsightList({ items, type }) {
 
     return (
       <p className="empty-text">
-        No insights available.
+        {isPro
+          ? "No recurring positive aspects identified yet."
+          : "No recurring complaints identified in this sample."}
       </p>
     );
   }
@@ -650,6 +660,11 @@ function InsightList({ items, type }) {
         const count =
           Number(item[countKey]) || 0;
 
+        const label =
+          item.bullet ||
+          item.display_label ||
+          formatLabel(item.name);
+
         return (
           <div
             className="insight-item"
@@ -659,11 +674,11 @@ function InsightList({ items, type }) {
             <div className="insight-item-header">
 
               <span>
-                {formatLabel(item.name)}
+                {label}
               </span>
 
               <strong>
-                {count} mentions
+                {count} {count === 1 ? "review" : "reviews"}
               </strong>
 
             </div>
@@ -689,6 +704,43 @@ function InsightList({ items, type }) {
         );
       })}
 
+    </div>
+  );
+}
+
+
+function ReviewImageThumbnails({ images = [], reviewId, onPreview }) {
+  const [broken, setBroken] = useState({});
+
+  const validImages = (Array.isArray(images) ? images : [])
+    .filter((url) => typeof url === "string" && url.trim() && !broken[url])
+    .slice(0, 4);
+
+  if (!validImages.length) {
+    return null;
+  }
+
+  return (
+    <div className="voice-photos" aria-label="Customer-uploaded photos">
+      {validImages.map((url, idx) => (
+        <button
+          type="button"
+          key={`${reviewId}-img-${idx}`}
+          className="voice-photo-thumb"
+          onClick={() => onPreview(url, `Customer photo ${idx + 1} (${reviewId})`)}
+          title="View customer photo"
+        >
+          <img
+            src={url}
+            alt={`Customer review photo ${idx + 1}`}
+            loading="lazy"
+            referrerPolicy="no-referrer"
+            onError={() =>
+              setBroken((prev) => ({ ...prev, [url]: true }))
+            }
+          />
+        </button>
+      ))}
     </div>
   );
 }
@@ -1003,7 +1055,13 @@ function App() {
 
   const [productName, setProductName] = useState("");
 
+  const [productUrl, setProductUrl] = useState("");
+
+  const [searchError, setSearchError] = useState("");
+
   const [data, setData] = useState(null);
+
+  const [socialData, setSocialData] = useState(null);
 
   const [loading, setLoading] = useState(false);
 
@@ -1013,6 +1071,8 @@ function App() {
     activeSection,
     setActiveSection,
   ] = useState("overview");
+
+  const [scrollProgress, setScrollProgress] = useState(0);
 
   const [
     sidebarOpen,
@@ -1054,6 +1114,10 @@ function App() {
     setVisibleReviews,
   ] = useState(10);
 
+  const [productImageFailed, setProductImageFailed] = useState(false);
+
+  const [previewPhoto, setPreviewPhoto] = useState(null);
+
 
   const overview = data?.overview || {};
 
@@ -1067,9 +1131,92 @@ function App() {
 
   const cons = data?.top_cons || [];
 
+  const keywords = data?.keywords || [];
+
+  const commonComplaints = data?.common_complaints || [];
+
   const reviews = data?.review_insights || [];
 
   const customerVoice = data?.customer_voice || [];
+
+  const socialPosts = socialData?.posts || [];
+
+  useEffect(() => {
+    setProductImageFailed(false);
+    setPreviewPhoto(null);
+  }, [data?.product?.canonical_name, data?.product?.product_image_url, data?.product?.image_url]);
+
+  useEffect(() => {
+    if (!previewPhoto) {
+      return undefined;
+    }
+    const handleKey = (event) => {
+      if (event.key === "Escape") {
+        setPreviewPhoto(null);
+      }
+    };
+    window.addEventListener("keydown", handleKey);
+    return () => window.removeEventListener("keydown", handleKey);
+  }, [previewPhoto]);
+
+  useEffect(() => {
+    const updateProgress = () => {
+      const scrollable =
+        document.documentElement.scrollHeight -
+        window.innerHeight;
+
+      setScrollProgress(
+        scrollable > 0
+          ? Math.min(
+              100,
+              Math.max(
+                0,
+                (window.scrollY / scrollable) * 100
+              )
+            )
+          : 0
+      );
+    };
+
+    updateProgress();
+    window.addEventListener("scroll", updateProgress, {
+      passive: true,
+    });
+
+    return () =>
+      window.removeEventListener("scroll", updateProgress);
+  }, []);
+
+  useEffect(() => {
+    if (!data) {
+      return undefined;
+    }
+
+    const sections = NAV_ITEMS
+      .map((item) => document.getElementById(item.id))
+      .filter(Boolean);
+
+    const observer = new IntersectionObserver(
+      (entries) => {
+        entries.forEach((entry) => {
+          if (entry.isIntersecting) {
+            setActiveSection(entry.target.id);
+            entry.target.classList.add("section-visible");
+          }
+        });
+      },
+      {
+        rootMargin: "-18% 0px -68% 0px",
+        threshold: 0,
+      }
+    );
+
+    sections.forEach((section) =>
+      observer.observe(section)
+    );
+
+    return () => observer.disconnect();
+  }, [data]);
 
 
   const reviewMap = useMemo(
@@ -1179,15 +1326,32 @@ function App() {
       ? "10% Vitamin C Serum"
       : productName.trim();
 
+    const requestedUrl = example
+      ? ""
+      : productUrl.trim();
 
-    if (!requestedBrand || !requestedProduct) {
+    if (requestedUrl) {
+      try {
+        const parsedUrl = new URL(requestedUrl);
 
-      setError(
-        "Please enter both brand and product name."
+        if (!["http:", "https:"].includes(parsedUrl.protocol)) {
+          throw new Error("invalid");
+        }
+      } catch {
+        setSearchError(
+          "Enter a valid product URL beginning with http:// or https://."
+        );
+        return;
+      }
+    } else if (!requestedBrand || !requestedProduct) {
+      setSearchError(
+        "Enter both Brand and Product Name, or provide a Product URL."
       );
-
       return;
     }
+
+    setSearchError("");
+
 
     analysisInFlight.current = true;
 
@@ -1197,6 +1361,12 @@ function App() {
       setBrand(requestedBrand);
 
       setProductName(requestedProduct);
+
+      setProductUrl("");
+    }
+
+    if (requestedUrl) {
+      setProductUrl(requestedUrl);
     }
 
 
@@ -1205,6 +1375,8 @@ function App() {
     setError("");
 
     setData(null);
+
+    setSocialData(null);
 
     setFeatureLimit(8);
 
@@ -1243,6 +1415,7 @@ function App() {
               body: JSON.stringify({
                 brand: requestedBrand,
                 product_name: requestedProduct,
+                product_url: requestedUrl,
               }),
             }
           );
@@ -1289,6 +1462,33 @@ function App() {
 
 
       setData(result);
+
+      let socialResult = null;
+      for (const baseUrl of API_URLS) {
+        try {
+          const socialResponse = await fetch(
+            `${baseUrl}/api/dashboard/social`,
+            {
+              method: "POST",
+              headers: {
+                "Content-Type": "application/json",
+              },
+              body: JSON.stringify({
+                brand: requestedBrand,
+                product_name: requestedProduct,
+                product_url: requestedUrl,
+              }),
+            }
+          );
+          if (socialResponse.ok) {
+            socialResult = await socialResponse.json();
+            break;
+          }
+        } catch {
+          // Social discovery is optional and must not invalidate marketplace analysis.
+        }
+      }
+      setSocialData(socialResult);
 
       window.scrollTo({
         top: 0,
@@ -1374,6 +1574,17 @@ function App() {
 
         <header className="topbar">
 
+          <div
+            className="scroll-progress"
+            aria-hidden="true"
+          >
+            <span
+              style={{
+                width: `${scrollProgress}%`,
+              }}
+            />
+          </div>
+
           <div className="topbar-title">
 
             <button
@@ -1387,7 +1598,7 @@ function App() {
             <div>
 
               <span className="breadcrumb">
-                Workspace / Product intelligence
+                Decision workspace / Real-world evidence
               </span>
 
               <h2>
@@ -1433,7 +1644,7 @@ function App() {
 
         <div className="dashboard-content">
 
-          <section className="search-section">
+          <section className={`search-section${socialData ? " has-social-pulse" : ""}`}>
 
             <div>
 
@@ -1442,12 +1653,11 @@ function App() {
               </p>
 
               <h2>
-                Product intelligence<span>.</span>
+                Curious to buy or not<span>?</span>
               </h2>
 
               <p>
-                Real reviews. Meaningful insights.
-                Better decisions.
+                Read the real evidence before you decide.
               </p>
 
             </div>
@@ -1494,6 +1704,32 @@ function App() {
               </div>
 
 
+              <div className="input-group url-input">
+
+                <label htmlFor="product-url">
+                  Product URL <span>(optional)</span>
+                </label>
+
+                <div className="url-input-wrap">
+
+                  <Icon name="link" size={17} />
+
+                  <input
+                    id="product-url"
+                    type="url"
+                    value={productUrl}
+                    onChange={(event) => {
+                      setProductUrl(event.target.value);
+                      setSearchError("");
+                    }}
+                    placeholder="https://www.amazon.in/dp/..."
+                  />
+
+                </div>
+
+              </div>
+
+
               <button
                 className="primary-button"
                 type="submit"
@@ -1512,6 +1748,47 @@ function App() {
               </button>
 
             </form>
+
+            {socialData && (
+              <a
+                className="social-pulse-card"
+                href="#social"
+                aria-label="Jump to social media evidence"
+              >
+                <div className="social-pulse-topline">
+                  <span className="social-pulse-icon">
+                    <Icon name="globe" size={18} />
+                  </span>
+                  <span>Social pulse</span>
+                  <strong>{socialData.post_count || 0}</strong>
+                </div>
+                <h3>What the internet is saying</h3>
+                <p>
+                  {socialData.post_count
+                    ? "Public posts and videos matched to this product."
+                    : "No relevant public posts found yet."}
+                </p>
+                <div className="social-pulse-platforms">
+                  {["Instagram", "YouTube", "X (Twitter)"].map((platform) => (
+                    <span key={platform}>
+                      {platform === "X (Twitter)" ? "X" : platform}
+                      <b>{socialData.platform_counts?.[platform] || 0}</b>
+                    </span>
+                  ))}
+                </div>
+              </a>
+            )}
+
+            <p className="search-hint">
+              You can search with a product URL only, or enter both
+              Brand and Product Name.
+            </p>
+
+            {searchError && (
+              <p className="inline-search-error" role="alert">
+                {searchError}
+              </p>
+            )}
 
 
             {error && (
@@ -1542,8 +1819,8 @@ function App() {
           {loading && (
 
             <LoadingDashboard
-              brand={brand}
-              product={productName}
+              brand={brand || "Product URL"}
+              product={productName || productUrl}
             />
           )}
 
@@ -1560,7 +1837,7 @@ function App() {
 
           {!loading && data && (
 
-            <div className="report-content">
+            <div className="report-content report-book">
 
               {/* PRODUCT OVERVIEW */}
 
@@ -1571,14 +1848,22 @@ function App() {
 
                 <div className="product-header">
 
-                  {(data.product.product_image_url || data.product.image_url) && (
+                  {(data.product.product_image_url || data.product.image_url) && !productImageFailed ? (
                     <div className="product-image-wrap">
                       <img
                         className="product-image"
                         src={data.product.product_image_url || data.product.image_url}
                         alt={`${data.product.canonical_name} product`}
                         referrerPolicy="no-referrer"
+                        onError={() => setProductImageFailed(true)}
                       />
+                    </div>
+                  ) : (
+                    <div
+                      className="product-image-wrap product-image-placeholder"
+                      aria-label="Product image unavailable"
+                    >
+                      <Icon name="package" size={40} />
                     </div>
                   )}
 
@@ -1595,6 +1880,10 @@ function App() {
                     <h1>
                       {data.product.canonical_name}
                     </h1>
+
+                    <p className="hero-editorial">
+                      Every opinion tells a story.
+                    </p>
 
                     <p>
 
@@ -2082,6 +2371,49 @@ function App() {
 
                   </p>
 
+                  {keywords.length > 0 && (
+                    <div className="keyword-block">
+                      <span className="insight-kicker">
+                        TOP KEYWORDS
+                      </span>
+                      <div className="keyword-pills">
+                        {keywords.slice(0, 12).map((kw) => (
+                          <span
+                            className="keyword-pill"
+                            key={kw.keyword}
+                            title={`Score: ${kw.score}`}
+                          >
+                            {kw.keyword}
+                            <strong>{kw.mentions}</strong>
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {commonComplaints.length > 0 && (
+                    <div className="complaints-block">
+                      <span className="insight-kicker negative-text">
+                        RECURRING COMPLAINTS (2+ REVIEWS)
+                      </span>
+                      <div className="complaints-list">
+                        {commonComplaints.slice(0, 6).map((item) => (
+                          <div className="complaint-row" key={item.theme}>
+                            <div>
+                              <strong>{item.theme}</strong>
+                              {item.representative_text && (
+                                <p>“{item.representative_text}”</p>
+                              )}
+                            </div>
+                            <span>
+                              {item.mentions} reviews ({item.percentage}%)
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
                 </article>
 
               </section>
@@ -2197,10 +2529,10 @@ function App() {
               >
 
                 <SectionHeading
-                  eyebrow="05 / REAL PEOPLE, REAL OPINIONS"
+                  eyebrow="REAL PEOPLE, REAL OPINIONS"
                   title="The customer voice"
                   description={
-                    "Selected customer feedback that brings the numbers to life."
+                    "Genuine matched reviews, with original wording and source attribution."
                   }
                 />
 
@@ -2222,7 +2554,7 @@ function App() {
                         return (
 
                           <article
-                            className="voice-card"
+                            className={`voice-card sentiment-${sentiment || "neutral"}`}
                             key={
                               `${item.review_id}-${index}`
                             }
@@ -2232,11 +2564,6 @@ function App() {
 
                               <SentimentBadge
                                 sentiment={sentiment}
-                              />
-
-                              <Icon
-                                name="quote"
-                                size={22}
                               />
 
                             </div>
@@ -2250,6 +2577,14 @@ function App() {
                               )}”
 
                             </blockquote>
+
+                            <ReviewImageThumbnails
+                              images={item.review_images || review.review_images || []}
+                              reviewId={item.review_id}
+                              onPreview={(url, alt) =>
+                                setPreviewPhoto({ url, alt })
+                              }
+                            />
 
 
                             <div className="voice-footer">
@@ -2315,6 +2650,77 @@ function App() {
               </section>
 
 
+              {/* SOCIAL MEDIA */}
+
+              <section
+                id="social"
+                className="report-section"
+              >
+
+                <SectionHeading
+                  eyebrow="06 / WHAT PEOPLE ARE DISCUSSING"
+                  title="What social media says"
+                  description="Discover what people and creators are saying about this product across public social platforms."
+                />
+
+                {socialPosts.length ? (
+                  <>
+                    <div className="social-platform-summary">
+                      {["Instagram", "YouTube", "X (Twitter)"].map((platform) => (
+                        <article className="panel social-platform-card" key={platform}>
+                          <strong>{platform}</strong>
+                          <span>{socialData?.platform_counts?.[platform] || 0} discovered</span>
+                        </article>
+                      ))}
+                    </div>
+
+                    <div className="social-post-grid">
+                      {socialPosts.map((post) => (
+                        <a
+                          className="panel social-post-card"
+                          key={`${post.platform}-${post.external_post_id}`}
+                          href={post.post_url}
+                          target="_blank"
+                          rel="noreferrer"
+                        >
+                          {post.thumbnail_url && (
+                            <img
+                              className="social-post-thumbnail"
+                              src={post.thumbnail_url}
+                              alt=""
+                              loading="lazy"
+                              referrerPolicy="no-referrer"
+                            />
+                          )}
+                          <div className="social-post-meta">
+                            <span>{post.platform}</span>
+                            {post.sentiment && (
+                              <SentimentBadge sentiment={post.sentiment} />
+                            )}
+                          </div>
+                          <h3>{post.title || "Public social post"}</h3>
+                          {post.content && <p>{post.content}</p>}
+                          <small>
+                            {post.creator_name || "Creator not available"} ·
+                            {" "}Product match {Math.round((post.product_match_confidence || 0) * 100)}%
+                          </small>
+                          <span className="social-open-link">Open original source</span>
+                        </a>
+                      ))}
+                    </div>
+                  </>
+                ) : (
+                  <article className="panel">
+                    <p className="empty-text">
+                      No relevant public social content was found for this product.
+                      {" "}Restricted or login-gated content is not shown.
+                    </p>
+                  </article>
+                )}
+
+              </section>
+
+
               {/* VERDICT */}
 
               <section
@@ -2323,7 +2729,7 @@ function App() {
               >
 
                 <SectionHeading
-                  eyebrow="06 / THE BIGGER PICTURE"
+                  eyebrow="07 / THE BIGGER PICTURE"
                   title="The intelligence verdict"
                   description={
                     "A consolidated AI interpretation of customer feedback."
@@ -2785,7 +3191,7 @@ function App() {
                       .map((review) => (
 
                         <div
-                          className="review-item"
+                          className={`review-item sentiment-${review.sentiment || "neutral"}`}
                           key={review.review_id}
                         >
 
@@ -3041,6 +3447,36 @@ function App() {
         </div>
 
       </main>
+
+      {previewPhoto && (
+        <div
+          className="photo-lightbox"
+          role="dialog"
+          aria-modal="true"
+          aria-label={previewPhoto.alt}
+          onClick={() => setPreviewPhoto(null)}
+        >
+          <div
+            className="photo-lightbox-inner"
+            onClick={(event) => event.stopPropagation()}
+          >
+            <button
+              type="button"
+              className="photo-lightbox-close"
+              onClick={() => setPreviewPhoto(null)}
+              aria-label="Close photo preview"
+            >
+              <Icon name="close" size={20} />
+            </button>
+            <img
+              src={previewPhoto.url}
+              alt={previewPhoto.alt}
+              referrerPolicy="no-referrer"
+            />
+            <p>{previewPhoto.alt}</p>
+          </div>
+        </div>
+      )}
 
     </div>
   );

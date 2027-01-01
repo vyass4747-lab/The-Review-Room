@@ -2,23 +2,12 @@ import re
 
 from urllib.parse import urlsplit, urlunsplit
 
-from bs4 import BeautifulSoup
+from .common import clean_html as _common_clean_html, extract_review_images
 
 
 def clean_html(value):
-
-    if not value:
-        return None
-
-    soup = BeautifulSoup(
-        str(value),
-        "html.parser"
-    )
-
-    return soup.get_text(
-        " ",
-        strip=True
-    ) or None
+    cleaned = _common_clean_html(value)
+    return cleaned or None
 
 
 async def get_product_id(page, product_url):
@@ -190,6 +179,7 @@ async def collect_judgeme(
             "product_id": product_id,
             "page": page_no,
             "sort_by": "most_relevant",
+            # Only keep English / Hinglish (skip other script languages).
             "skip_other_languages": "true",
             "widget_theme": "align",
             "shop_domain": shop_domain,
@@ -279,6 +269,32 @@ async def collect_judgeme(
 
                 verified = None
 
+            raw_pictures = (
+                review.get("pictures")
+                or review.get("photos")
+                or review.get("images")
+                or []
+            )
+            picture_urls = []
+            if isinstance(raw_pictures, list):
+                for pic in raw_pictures:
+                    if isinstance(pic, dict):
+                        urls_obj = pic.get("urls") if isinstance(pic.get("urls"), dict) else pic
+                        picture_urls.append(
+                            urls_obj.get("original")
+                            or urls_obj.get("huge")
+                            or urls_obj.get("compact")
+                            or urls_obj.get("small")
+                            or pic.get("url")
+                        )
+                    elif isinstance(pic, str):
+                        picture_urls.append(pic)
+
+            review_images = extract_review_images(
+                picture_urls,
+                base_url=product_url,
+            )
+
             reviews.append(
                 {
                     "review_id": review_id,
@@ -294,6 +310,7 @@ async def collect_judgeme(
                         or review.get("review_date")
                     ),
                     "verified_purchase": verified,
+                    "review_images": review_images,
                 }
             )
 

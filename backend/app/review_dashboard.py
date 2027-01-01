@@ -5,6 +5,7 @@ import logging
 import os
 import tempfile
 import time
+import uuid
 
 from collections import Counter, defaultdict
 
@@ -12,7 +13,7 @@ from pathlib import Path
 
 from fastapi import APIRouter, HTTPException
 
-from pydantic import BaseModel
+from pydantic import BaseModel, model_validator
 
 from starlette.concurrency import run_in_threadpool
 
@@ -24,12 +25,37 @@ from starlette.concurrency import run_in_threadpool
 from app.services.product_resolver import (
     resolve_and_fetch,
     fetch_collected_reviews,
+    resolve_url_from_database,
 )
 
 from app.services.review_intelligence import (
     analyze_reviews,
+    get_intelligence_mode,
     SENTIMENTS,
 )
+
+from app.services.product_url import (
+    expand_product_url,
+    extract_identity_from_url,
+    normalize_product_url,
+    resolve_product_from_url,
+    validate_product_url,
+)
+
+from app.services.product_image_service import (
+    get_cached_product_image,
+    is_marketplace_source,
+    resolve_product_image_from_urls,
+    save_cached_product_image,
+    select_best_product_image,
+    validate_image_url,
+)
+
+from app.agents.discovery_agent import discover_social_content
+from app.agents.social_collector import extract_public_social_content
+from app.database.social_repository import save_social_posts
+from app.preprocessing.language import is_english_or_hinglish
+from app.services.sentiment_service import predict_sentiments
 
 
 # -----------------------------
@@ -46,6 +72,145 @@ router = APIRouter(
 )
 
 
+class SocialRequest(BaseModel):
+    brand: str = ""
+    product_name: str = ""
+
+
+@router.post("/social")
+async def analyze_social_content(request: SocialRequest):
+    brand = request.brand.strip()
+    product_name = request.product_name.strip()
+
+    if not brand or not product_name:
+        raise HTTPException(
+            status_code=422,
+            detail="Brand and product name are required.",
+        )
+
+    posts = await run_in_threadpool(
+        discover_social_content,
+        brand,
+        product_name,
+    )
+
+    collected_posts = await run_in_threadpool(
+        lambda: [extract_public_social_content(post) for post in posts]
+    )
+    posts = collected_posts
+
+    for post in posts:
+        text = " ".join(
+            [
+                post.get("title") or "",
+                post.get("content") or "",
+            ]
+        ).strip()
+        if not text or not is_english_or_hinglish(text):
+            post["sentiment"] = None
+            post["sentiment_confidence"] = None
+            post["sentiment_status"] = "unsupported_or_empty_language"
+            continue
+        prediction = predict_sentiments(
+            [
+                {
+                    "id": post["external_post_id"],
+                    "source": post["platform"],
+                    "text": text,
+                }
+            ]
+        )[0]
+        post["sentiment"] = prediction.get("sentiment")
+        post["sentiment_confidence"] = prediction.get("confidence")
+        post["sentiment_status"] = prediction.get("status")
+
+    try:
+        saved_count = await run_in_threadpool(
+            save_social_posts,
+            brand,
+            product_name,
+            posts,
+        )
+        storage_status = "saved"
+    except Exception as exc:
+        logger.warning("Social post persistence failed: %s", exc)
+        saved_count = 0
+        storage_status = "unavailable"
+
+    platforms = ["Instagram", "YouTube", "X (Twitter)"]
+    platform_diagnostics = {}
+    for platform in platforms:
+        platform_posts = [
+            post for post in posts if post["platform"] == platform
+        ]
+        collected = sum(
+            1 for post in platform_posts
+            if post.get("collection_status") == "content_collected"
+        )
+        inaccessible = sum(
+            1 for post in platform_posts
+            if post.get("collection_status") != "content_collected"
+        )
+        platform_diagnostics[platform] = {
+            "discovered": len(platform_posts),
+            "collected": collected,
+            "inaccessible": inaccessible,
+            "accessible_comments": sum(
+                int(post.get("comment_count") or 0)
+                for post in platform_posts
+            ),
+            "reason": (
+                "No relevant public content discovered."
+                if not platform_posts
+                else (
+                    "Public metadata/content was collected."
+                    if collected
+                    else "Content discovered but public metadata could not be accessed."
+                )
+            ),
+        }
+
+    return {
+        "status": "success",
+        "product": {
+            "brand": brand,
+            "name": product_name,
+        },
+        "storage_status": storage_status,
+        "saved_post_count": saved_count,
+        "post_count": len(posts),
+        "collected_post_count": sum(
+            1 for post in posts
+            if post.get("collection_status") == "content_collected"
+        ),
+        "accessible_comment_count": sum(
+            int(post.get("comment_count") or 0)
+            for post in posts
+        ),
+        "collected_post_count": sum(
+            1 for post in posts
+            if post.get("collection_status") == "content_collected"
+        ),
+        "accessible_comment_count": sum(
+            int(post.get("comment_count") or 0)
+            for post in posts
+        ),
+        "platform_counts": {
+            platform: sum(
+                1 for post in posts if post["platform"] == platform
+            )
+            for platform in platforms
+        },
+        "platform_diagnostics": platform_diagnostics,
+        "posts": posts,
+        "limitations": [
+            "Only publicly searchable social URLs are discovered.",
+            "Comments are not invented or counted unless an authorized/public comment source is available.",
+            "Instagram and X reply/comment access depends on platform API permissions.",
+        ],
+    }
+
+
 # -----------------------------
 # DASHBOARD CACHE
 # -----------------------------
@@ -58,10 +223,10 @@ CACHE_DIR = (
 )
 
 
-# Version 3 prevents using old dashboard
-# responses after the latest integration changes.
+# Version 7 enforces strict English/Hinglish-only review filtering, expands short
+# product URLs reliably, and runs URL resolution off the FastAPI event loop.
 
-CACHE_VERSION = 3
+CACHE_VERSION = 7
 
 CACHE_TTL = 24 * 60 * 60
 
@@ -83,19 +248,46 @@ async def get_inflight_lock(key):
 
 class DashboardRequest(BaseModel):
 
-    brand: str
+    brand: str = ""
 
-    product_name: str
+    product_name: str = ""
+
+    product_url: str = ""
 
     force_refresh: bool = False
+
+    @model_validator(mode="after")
+    def validate_identity(self):
+        brand = self.brand.strip()
+        product_name = self.product_name.strip()
+        product_url = self.product_url.strip()
+
+        if product_url:
+            try:
+                # Normalize shape here; DNS/SSRF validation runs off the event loop in the handler
+                self.product_url = normalize_product_url(product_url)
+            except ValueError as exc:
+                raise ValueError(str(exc)) from exc
+            return self
+
+        if not brand or not product_name:
+            raise ValueError(
+                "Brand and product name are required when product URL is not provided."
+            )
+
+        return self
 
 
 def cache_path(
     brand,
     product_name,
+    product_url="",
+    intelligence_mode=None,
 ):
 
-    normalized = "|".join(
+    mode = get_intelligence_mode(intelligence_mode)
+
+    identity = product_url or "|".join(
 
         " ".join(value.casefold().split())
 
@@ -105,15 +297,18 @@ def cache_path(
         )
     )
 
+    normalized = f"mode={mode}|{identity}"
+
     key = hashlib.sha256(
 
         normalized.encode("utf-8")
 
     ).hexdigest()
+    
 
     return CACHE_DIR / (
 
-        f"v{CACHE_VERSION}_{key}.json"
+        f"v{CACHE_VERSION}_{mode}_{key}.json"
     )
 
 def read_cache(path):
@@ -507,30 +702,82 @@ async def analyze_product_dashboard(
 ):
 
     started = time.perf_counter()
+    request_id = uuid.uuid4().hex[:12]
 
     brand = request.brand.strip()
 
     product_name = request.product_name.strip()
 
-    if not brand or not product_name:
+    product_url = request.product_url.strip()
 
-        raise HTTPException(
+    if product_url:
+        # Expand short links (e.g. amzn.in/d/..., fkrt.it/...) safely off the event loop
+        product_url = await run_in_threadpool(expand_product_url, product_url)
+        try:
+            product_url = await run_in_threadpool(validate_product_url, product_url)
+        except ValueError as exc:
+            # Allow known DB URLs even on transient DNS hiccup; otherwise block private/local URLs
+            if "Private or local" in str(exc) or "Credentials" in str(exc) or "http or https" in str(exc):
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
 
-            status_code=400,
-
-            detail=(
-
-                "Brand and product name "
-
-                "are required."
-            ),
+        database_identity = await run_in_threadpool(
+            resolve_url_from_database,
+            product_url,
         )
+
+        if database_identity is not None:
+            brand = brand or database_identity["brand"]
+            product_name = (
+                product_name
+                or database_identity["product_name"]
+            )
+            product_url = database_identity["normalized_url"]
+
+    if product_url and not (brand and product_name):
+        try:
+            resolved_url = await run_in_threadpool(
+                resolve_product_from_url,
+                product_url,
+            )
+            brand = brand or resolved_url["brand"]
+            product_name = (
+                product_name
+                or resolved_url["product_name"]
+            )
+            product_url = resolved_url["normalized_url"]
+        except Exception as exc:
+            print(f"[Dashboard] URL metadata fetch failed ({type(exc).__name__}: {exc}); using DB/slug fallback...")
+            database_identity = await run_in_threadpool(
+                resolve_url_from_database,
+                product_url,
+            )
+
+            if database_identity is not None:
+                brand = brand or database_identity["brand"]
+                product_name = (
+                    product_name
+                    or database_identity["product_name"]
+                )
+                product_url = database_identity["normalized_url"]
+            else:
+                try:
+                    fallback = extract_identity_from_url(product_url)
+                    brand = brand or fallback["brand"]
+                    product_name = product_name or fallback["product_name"]
+                    product_url = fallback["normalized_url"]
+                    print(f"[Dashboard] Using URL slug fallback identity: brand={brand!r} product_name={product_name!r}")
+                except Exception:
+                    raise HTTPException(
+                        status_code=422,
+                        detail=f"Could not resolve product URL: {exc}",
+                    ) from exc
 
     path = cache_path(
 
         brand,
 
         product_name,
+        product_url,
     )
 
     request_lock = None
@@ -540,9 +787,13 @@ async def analyze_product_dashboard(
         "\n========== DASHBOARD REQUEST =========="
     )
 
+    print(f"Request ID: {request_id}")
+
     print(f"Brand: {brand}")
 
     print(f"Product: {product_name}")
+
+    print(f"URL: {product_url or 'not provided'}")
 
     try:
 
@@ -682,6 +933,7 @@ async def analyze_product_dashboard(
                 brand,
 
                 product_name,
+                product_url,
             )
 
             print(
@@ -757,12 +1009,12 @@ async def analyze_product_dashboard(
             )
 
         # --------------------------------
-        # STEP 6: GROQ REVIEW INTELLIGENCE
+        # STEP 6: LOCAL-FIRST REVIEW INTELLIGENCE
         # --------------------------------
 
         print(
 
-            "\n[Dashboard] Starting Groq analysis..."
+            "\n[Dashboard] Starting review intelligence pipeline..."
 
             f"\nReviews: {len(reviews)}"
         )
@@ -778,14 +1030,23 @@ async def analyze_product_dashboard(
 
         print(
 
-            f"[Groq] Analysis completed in "
+            f"[Intelligence] Analysis completed in "
 
-            f"{round(time.perf_counter() - analysis_started, 2)}s"
+            f"{round(time.perf_counter() - analysis_started, 2)}s "
+            f"(method={intelligence.get('analysis_method')})"
         )
 
         # --------------------------------
         # STEP 7: ATTACH ORIGINAL REVIEW DATA
         # --------------------------------
+
+        lookup_by_key = {
+            (
+                str(review.get("source") or "").strip().casefold(),
+                str(review.get("id") or "").strip(),
+            ): review
+            for review in reviews
+        }
 
         lookup = {
 
@@ -798,7 +1059,12 @@ async def analyze_product_dashboard(
 
         for result in intelligence["results"]:
 
-            review = lookup[
+            result_key = (
+                str(result.get("source") or "").strip().casefold(),
+                str(result.get("review_id") or "").strip(),
+            )
+
+            review = lookup_by_key.get(result_key) or lookup[
 
                 result["review_id"]
             ]
@@ -838,8 +1104,148 @@ async def analyze_product_dashboard(
 
                         "source_url"
                     ),
+
+                    "review_images": (
+                        review.get("review_images")
+                        if isinstance(review.get("review_images"), list)
+                        else []
+                    ),
                 }
             )
+
+        # --------------------------------
+        # STEP 7B: RESOLVE OFFICIAL PRODUCT IMAGE
+        # --------------------------------
+
+        image_started = time.perf_counter()
+        canonical_name = resolution["canonical_name"]
+        resolved_image = {
+            "image_url": None,
+            "image_source": None,
+            "image_status": "unavailable",
+        }
+        try:
+            image_candidates = []
+
+            coll_img = (collection_result or {}).get("product_image")
+            coll_img_source = (collection_result or {}).get("product_image_source")
+            if coll_img:
+                image_candidates.append(
+                    {
+                        "url": coll_img,
+                        "source": coll_img_source or "collection",
+                        "source_type": (
+                            "marketplace"
+                            if is_marketplace_source(coll_img_source or "")
+                            else "official"
+                        ),
+                        "origin": (
+                            "marketplace"
+                            if is_marketplace_source(coll_img_source or "")
+                            else "product_gallery"
+                        ),
+                    }
+                )
+
+            for rev in reviews:
+                db_img = rev.get("product_image_url")
+                db_img_src = rev.get("product_image_source") or rev.get("source") or ""
+                if db_img:
+                    image_candidates.append(
+                        {
+                            "url": db_img,
+                            "source": db_img_src,
+                            "source_type": (
+                                "marketplace"
+                                if is_marketplace_source(db_img_src)
+                                else "official"
+                            ),
+                            "origin": (
+                                "marketplace"
+                                if is_marketplace_source(db_img_src)
+                                else "json_ld"
+                            ),
+                        }
+                    )
+
+            resolved_image = select_best_product_image(
+                image_candidates,
+                product_name=canonical_name,
+            )
+
+            if resolved_image["image_status"] != "available":
+                cached_image = await run_in_threadpool(
+                    get_cached_product_image,
+                    brand,
+                    canonical_name,
+                )
+                if cached_image is not None:
+                    resolved_image = cached_image
+
+            if resolved_image["image_status"] != "available":
+                source_urls = [
+                    rev.get("source_url")
+                    for rev in reviews
+                    if rev.get("source_url")
+                ]
+                if product_url:
+                    source_urls.insert(0, product_url)
+                resolved_image = await run_in_threadpool(
+                    resolve_product_image_from_urls,
+                    brand,
+                    canonical_name,
+                    source_urls,
+                )
+            elif resolved_image.get("image_url"):
+                await run_in_threadpool(
+                    save_cached_product_image,
+                    brand,
+                    canonical_name,
+                    resolved_image["image_url"],
+                    resolved_image.get("image_source"),
+                )
+        except Exception as img_exc:
+            # Optional image extraction must NEVER break review analysis.
+            logger.warning(
+                "Product image resolution failed (non-fatal): %s: %s",
+                type(img_exc).__name__,
+                img_exc,
+            )
+            resolved_image = {
+                "image_url": None,
+                "image_source": None,
+                "image_status": "error",
+            }
+
+        print(
+            f"[Image] status={resolved_image['image_status']} "
+            f"source={resolved_image.get('image_source')} "
+            f"time={round(time.perf_counter() - image_started, 2)}s"
+        )
+
+        # Build honest per-source diagnostics (preserving official & marketplace visibility).
+        if collection_result and collection_result.get("source_diagnostics"):
+            source_diagnostics = collection_result["source_diagnostics"]
+        else:
+            source_counts = Counter(
+                str(rev.get("source") or "unknown").lower() for rev in reviews
+            )
+            source_img_counts = Counter()
+            for rev in reviews:
+                imgs = rev.get("review_images") or []
+                if isinstance(imgs, list) and imgs:
+                    source_img_counts[str(rev.get("source") or "unknown").lower()] += len(imgs)
+            source_diagnostics = {
+                src: {
+                    "status": "database",
+                    "before_dedup": int(cnt),
+                    "after_dedup": int(cnt),
+                    "review_images": int(source_img_counts.get(src, 0)),
+                    "empty_reasons": [],
+                    "errors": [],
+                }
+                for src, cnt in sorted(source_counts.items())
+            }
 
         # --------------------------------
         # STEP 8: BUILD COMPLETE RESPONSE
@@ -855,23 +1261,15 @@ async def analyze_product_dashboard(
 
                 "requested_name": product_name,
 
-                "image_url": (
-                    (collection_result or {}).get(
-                        "product_image"
-                    )
-                    or None
-                ),
+                "image_url": resolved_image.get("image_url"),
 
-                "product_image_url": (
-                    (collection_result or {}).get(
-                        "product_image"
-                    )
-                    or None
-                ),
+                "product_image_url": resolved_image.get("image_url"),
 
-                "canonical_name": resolution[
-                    "canonical_name"
-                ],
+                "product_image_source": resolved_image.get("image_source"),
+
+                "image_status": resolved_image.get("image_status", "unavailable"),
+
+                "canonical_name": canonical_name,
 
                 "matched_product_ids": resolution[
                     "matched_product_ids"
@@ -889,6 +1287,8 @@ async def analyze_product_dashboard(
             "collection_attempted": (
                 collection_attempted
             ),
+
+            "source_diagnostics": source_diagnostics,
 
             "overview": calculate_overview(
 
@@ -926,7 +1326,27 @@ async def analyze_product_dashboard(
 
             "analysis_method": intelligence.get(
                 "analysis_method",
-                "groq",
+                "local_ml_intelligence",
+            ),
+
+            "keywords": intelligence.get(
+                "keywords",
+                [],
+            ),
+
+            "common_complaints": intelligence.get(
+                "common_complaints",
+                [],
+            ),
+
+            "isolated_concerns": intelligence.get(
+                "isolated_concerns",
+                [],
+            ),
+
+            "analysis_metadata": intelligence.get(
+                "analysis_metadata",
+                {},
             ),
 
             "review_insights": enriched,

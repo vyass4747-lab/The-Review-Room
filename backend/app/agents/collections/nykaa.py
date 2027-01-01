@@ -8,12 +8,25 @@ from urllib.parse import (
 from playwright.async_api import async_playwright
 
 from .common import (
+    extract_review_images,
     get_product_image,
     launch,
     make_review,
     extract_variant,
     extract_quantity,
 )
+
+
+def extract_nykaa_review_images(item, source_url):
+    """Extract customer-uploaded photo URLs from Nykaa gateway API review payload."""
+    raw = (
+        item.get("images")
+        or item.get("reviewImages")
+        or item.get("imageUrls")
+        or item.get("media")
+        or []
+    )
+    return extract_review_images(raw, base_url=source_url)
 
 
 def get_product_ids(product_url):
@@ -107,7 +120,11 @@ async def collect_reviews(
                 timeout=20000,
             )
 
-            product_image = await get_product_image(page)
+            product_image = await get_product_image(
+                page,
+                product_name=product_name,
+                source_type="marketplace",
+            )
 
             reviews = []
             seen_ids = set()
@@ -177,6 +194,7 @@ async def collect_reviews(
                         verified=item.get("isBuyer"),
                         variant_value=product_variant,
                         quantity_value=product_quantity,
+                        review_images=extract_nykaa_review_images(item, product_url),
                     )
 
                     if not review:
@@ -184,6 +202,7 @@ async def collect_reviews(
 
                     if product_image:
                         review["product_image"] = product_image
+                        review["product_image_source"] = "nykaa.com"
 
                     if (
                         review["review_id"]

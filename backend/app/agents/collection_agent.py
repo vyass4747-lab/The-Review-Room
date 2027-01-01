@@ -26,9 +26,15 @@ from app.database.repository import save_reviews_to_db
 from app.agents.discovery_agent import discovery_agent
 
 from app.agents.collections.common import (
+    extract_product_attributes,
     extract_quantity,
     extract_variant,
     launch,
+)
+from app.services.product_image_service import (
+    is_marketplace_source,
+    save_cached_product_image,
+    select_best_product_image,
 )
 
 from app.agents.collections.amazon import (
@@ -69,15 +75,15 @@ COLLECTORS = {
 
 
 MAX_PARALLEL_SITES = int(
-    os.getenv("COLLECTION_WORKERS", "5")
+    os.getenv("COLLECTION_WORKERS", "6")
 )
 
 MAX_URLS_PER_SITE = int(
-    os.getenv("COLLECTION_MAX_URLS_PER_SITE", "1")
+    os.getenv("COLLECTION_MAX_URLS_PER_SITE", "2")
 )
 
 MAX_REVIEW_PAGES = int(
-    os.getenv("COLLECTION_MAX_PAGES", "1")
+    os.getenv("COLLECTION_MAX_PAGES", "8")
 )
 
 IDENTITY_STOP_WORDS = {
@@ -125,8 +131,12 @@ def deterministic_candidate_identity(
     brand_compact = normalized_brand.replace(" ", "")
     candidate_compact = normalized_candidate.replace(" ", "")
 
+    if candidate.get("user_provided") is True:
+        return True, 1.0, "user-provided exact product URL"
+
     brand_match = (
-        normalized_brand in normalized_candidate
+        candidate.get("source_type") == "official"
+        or normalized_brand in normalized_candidate
         or brand_compact in candidate_compact
         or bool(
             identity_tokens(brand)
@@ -135,6 +145,21 @@ def deterministic_candidate_identity(
             )
         )
     )
+
+    # Check authoritative title/URL (NOT noisy search snippet description which
+    # often mentions "also try SPF 30" or related shades/sizes).
+    req_attrs = extract_product_attributes(product_name)
+    cand_attrs = extract_product_attributes(f"{title} {url}")
+
+    if req_attrs["spf"] and cand_attrs["spf"] and req_attrs["spf"] != cand_attrs["spf"]:
+        return False, 0.0, "spf mismatch"
+
+    if (
+        req_attrs["shade_or_flavor"]
+        and cand_attrs["shade_or_flavor"]
+        and req_attrs["shade_or_flavor"] != cand_attrs["shade_or_flavor"]
+    ):
+        return False, 0.0, "shade/flavor mismatch"
 
     requested_variant = extract_variant(product_name)
     candidate_variant = (
@@ -190,8 +215,18 @@ def deterministic_candidate_identity(
     if not brand_match:
         return False, score, "brand mismatch"
 
+    # Only enforce URL-slug token overlap when the URL actually contains a
+    # descriptive slug (skip ID-only paths like Amazon `/dp/B0...` or Flipkart `/p/itm...`).
+    parsed_path = urlparse(url).path.lower()
+    is_id_only_marketplace_url = bool(
+        re.search(r"^/(?:dp|gp/product)/[a-z0-9]{10}/?$", parsed_path)
+        or re.search(r"^/(?:reviews|p)/\d+/?$", parsed_path)
+        or re.search(r"/p/itm[a-z0-9]+/?$", parsed_path)
+    )
+
     if (
         candidate.get("source_type") == "marketplace"
+        and not is_id_only_marketplace_url
         and url_tokens
         and requested_tokens
     ):
@@ -266,7 +301,7 @@ def looks_like_product(
             r"/\d+(?:/buy)?/?$",
 
         "official":
-            r"/products?/[^/]+",
+            r"/(?:products?|p|pd|item)/[^/]+",
 
     }
 
@@ -364,8 +399,10 @@ def matches_requested_variant(
 # -----------------------------
 
 def remove_duplicates(reviews):
-
-    unique = {}
+    """Deduplicate by (source, review_id) and normalized (source, title, text)."""
+    unique = []
+    seen_ids = set()
+    seen_content = set()
 
     for review in reviews:
 
@@ -376,14 +413,24 @@ def remove_duplicates(reviews):
         if not review_id or not source:
             continue
 
-        key = (
-            str(source).strip().lower(),
-            str(review_id).strip(),
-        )
+        norm_source = str(source).strip().lower()
+        id_key = (norm_source, str(review_id).strip())
+        if id_key in seen_ids:
+            continue
 
-        unique[key] = review
+        norm_title = " ".join(str(review.get("review_title") or "").casefold().split())
+        norm_text = " ".join(str(review.get("review_text") or "").casefold().split())
+        content_key = (norm_source, norm_title, norm_text) if (norm_title or norm_text) else None
+        if content_key and content_key in seen_content:
+            continue
 
-    return list(unique.values())
+        seen_ids.add(id_key)
+        if content_key:
+            seen_content.add(content_key)
+
+        unique.append(review)
+
+    return unique
 
 
 # -----------------------------
@@ -770,9 +817,10 @@ async def resolve_official_urls(
     brand,
     product_name,
     url,
+    user_provided=False,
 ):
 
-    if looks_like_product(
+    if user_provided or looks_like_product(
         url,
         "official",
     ):
@@ -867,6 +915,8 @@ async def collect_from_website(
                         product_name,
 
                         url,
+
+                        user_provided=bool(product.get("user_provided")),
                     )
 
                 else:
@@ -896,11 +946,12 @@ async def collect_from_website(
                         "url": product_url,
                     }
 
-                    if not matches_requested_variant(
-
-                        requested_variant,
-
-                        discovered_product,
+                    if (
+                        not product.get("user_provided")
+                        and not matches_requested_variant(
+                            requested_variant,
+                            discovered_product,
+                        )
                     ):
 
                         print(
@@ -1107,7 +1158,7 @@ async def collection_agent(
 
             continue
 
-        if website != "official":
+        if website != "official" and not product.get("user_provided"):
 
             if not looks_like_product(
                 url,
@@ -1249,21 +1300,91 @@ async def collection_agent(
         )
 
     # -----------------------------
-    # REMOVE DUPLICATES
+    # REMOVE DUPLICATES & COUNT BEFORE/AFTER
     # -----------------------------
+
+    before_dedup_counts = Counter(
+        str(review.get("source") or "unknown").lower()
+        for review in all_reviews
+    )
 
     all_reviews = remove_duplicates(
         all_reviews
     )
 
-    product_image = next(
-        (
-            review.get("product_image")
-            for review in all_reviews
-            if review.get("product_image")
-        ),
-        None,
+    after_dedup_counts = Counter(
+        str(review.get("source") or "unknown").lower()
+        for review in all_reviews
     )
+
+    review_image_counts = Counter()
+    for review in all_reviews:
+        imgs = review.get("review_images") or []
+        if imgs:
+            review_image_counts[str(review.get("source") or "unknown").lower()] += len(imgs)
+
+    # Prefer official product image over marketplace image using ranked validator.
+    image_candidates = []
+    seen_img_urls = set()
+    for review in all_reviews:
+        img_url = review.get("product_image")
+        if not img_url or img_url in seen_img_urls:
+            continue
+        seen_img_urls.add(img_url)
+        img_source = str(review.get("product_image_source") or review.get("source") or "")
+        image_candidates.append(
+            {
+                "url": img_url,
+                "source": img_source,
+                "source_type": "marketplace" if is_marketplace_source(img_source) else "official",
+                "origin": "marketplace" if is_marketplace_source(img_source) else "product_gallery",
+                "page_url": review.get("source_url") or "",
+            }
+        )
+
+    best_image = select_best_product_image(
+        image_candidates,
+        product_name=product_name,
+    )
+    product_image = best_image.get("image_url")
+    product_image_source = best_image.get("image_source")
+    product_image_status = best_image.get("image_status", "unavailable")
+
+    if product_image:
+        save_cached_product_image(
+            brand,
+            product_name,
+            product_image,
+            product_image_source,
+        )
+
+    source_diagnostics = {}
+    all_sources = sorted(
+        set(before_dedup_counts.keys())
+        | set(after_dedup_counts.keys())
+        | {str(item.get("website") or "").lower() for item in empty_urls if item.get("website")}
+        | {str(item.get("website") or "").lower() for item in failed_urls if item.get("website")}
+    )
+    for src in all_sources:
+        src_empty = [item for item in empty_urls if str(item.get("website") or "").lower() == src]
+        src_failed = [item for item in failed_urls if str(item.get("website") or "").lower() == src]
+        count_after = int(after_dedup_counts.get(src, 0))
+        if count_after > 0:
+            status = "collected"
+        elif src_failed:
+            status = "failed"
+        elif src_empty:
+            status = "no_reviews_exposed"
+        else:
+            status = "not_found"
+        source_diagnostics[src] = {
+            "status": status,
+            "before_dedup": int(before_dedup_counts.get(src, 0)),
+            "after_dedup": count_after,
+            "review_images": int(review_image_counts.get(src, 0)),
+            "empty_reasons": [item.get("reason", "") for item in src_empty],
+            "errors": [item.get("error", "") for item in src_failed],
+        }
 
     # -----------------------------
     # SAVE TO POSTGRESQL
@@ -1324,21 +1445,15 @@ async def collection_agent(
         f"{db_result['skipped']}"
     )
 
-    source_counts = Counter(
-
-        str(review["source"]).lower()
-
-        for review in all_reviews
-    )
-
     print(
-        "\n========== SOURCE-WISE REVIEWS =========="
+        "\n========== SOURCE-WISE REVIEWS (BEFORE -> AFTER DEDUP) =========="
     )
 
-    for source, count in source_counts.items():
+    for source, info in source_diagnostics.items():
 
         print(
-            f"{source}: {count}"
+            f"{source}: {info['before_dedup']} -> {info['after_dedup']} "
+            f"(status={info['status']}, review_images={info['review_images']})"
         )
 
     if failed_urls:
@@ -1383,6 +1498,12 @@ async def collection_agent(
 
         "product_image": product_image,
 
+        "product_image_source": product_image_source,
+
+        "product_image_status": product_image_status,
+
+        "source_diagnostics": source_diagnostics,
+
         "failed_urls": failed_urls,
 
         "empty_urls": empty_urls,
@@ -1404,6 +1525,7 @@ async def collection_agent(
 async def run_collection(
     brand,
     product_name,
+    product_url="",
 ):
 
     discovery_started = time.perf_counter()
@@ -1416,6 +1538,30 @@ async def run_collection(
 
         product_name,
     )
+
+    if product_url:
+        discovered_products.insert(
+            0,
+            {
+                "website": urlparse(product_url).hostname or "",
+                "title": f"{brand} {product_name}",
+                "url": product_url,
+                "description": "User-provided product URL",
+                "user_provided": True,
+                "source_type": (
+                    "marketplace"
+                    if any(
+                        host == domain
+                        or host.endswith("." + domain)
+                        for domain in COLLECTORS
+                        for host in [
+                            (urlparse(product_url).hostname or "").lower()
+                        ]
+                    )
+                    else "official"
+                ),
+            },
+        )
 
     print(
         f"[Discovery] Duration: "

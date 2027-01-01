@@ -4,7 +4,14 @@ from urllib.parse import urlparse, urljoin
 
 from playwright.async_api import async_playwright
 
-from app.agents.collections.common import get_product_image
+from app.preprocessing.language import is_english_or_hinglish
+from app.agents.collections.common import (
+    clean_html,
+    clean_text,
+    extract_review_images,
+    get_product_image,
+    is_corrupted_review_text,
+)
 
 
 def extract_product_id(url):
@@ -190,9 +197,9 @@ async def find_review_cards(page):
 
 
 async def collect_myntra(
+    product_url,
     brand,
     product_name,
-    product_url,
     max_pages=3
 ):
     """
@@ -263,7 +270,11 @@ async def collect_myntra(
                     f"{response.status}"
                 )
 
-            product_image = await get_product_image(page)
+            product_image = await get_product_image(
+                page,
+                product_name=product_name,
+                source_type="marketplace",
+            )
 
             if response and response.status >= 400:
                 print("[Myntra] Review page unavailable")
@@ -329,9 +340,32 @@ async def collect_myntra(
                         ]
                     )
 
+                    review_text = clean_html(review_text)
+                    review_title = clean_text(review_title)
+                    review_date = clean_text(review_date)
+
                     # Sentiment model ke liye review text important hai.
-                    if not review_text:
+                    if is_corrupted_review_text(review_text):
                         continue
+                    if not is_english_or_hinglish(f"{review_title} {review_text}".strip()):
+                        continue
+
+                    raw_review_imgs = []
+                    try:
+                        img_els = await card.query_selector_all(
+                            "img[class*='image'], img[class*='photo'], img[class*='media'], [class*='review-image'] img, [class*='user-review'] img"
+                        )
+                        for img_el in img_els[:6]:
+                            src = (
+                                await img_el.get_attribute("src")
+                                or await img_el.get_attribute("data-src")
+                                or ""
+                            ).strip()
+                            if src:
+                                raw_review_imgs.append(src)
+                    except Exception:
+                        pass
+                    review_images = extract_review_images(raw_review_imgs, base_url=page.url)
 
                     review_id = (
                         await card.get_attribute("data-review-id")
@@ -362,11 +396,13 @@ async def collect_myntra(
                         "review_text": review_text,
                         "review_date": review_date,
                         "verified_purchase": None,
-                        "source_url": product_url
+                        "source_url": product_url,
+                        "review_images": review_images,
                     }
 
                     if product_image:
                         review["product_image"] = product_image
+                        review["product_image_source"] = "myntra.com"
 
                     all_reviews.append(review)
                     page_reviews += 1
