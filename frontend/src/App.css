@@ -5649,3 +5649,305 @@ body,
 .report-book > .report-section:not([id]) .matching-panel {
   margin: 0 !important;
 }
+
+/* ==========================================================
+   FINAL FRONTEND READABILITY + RESPONSIVE LAYOUT FIXES
+   Keep the overview dark; keep report sections light and legible.
+========================================================== */
+.report-content {
+  width: 100%;
+  min-width: 0;
+  padding: 18px 0 56px;
+  animation: none;
+  color: #292633;
+}
+
+.report-section {
+  position: relative !important;
+  inset: auto !important;
+  z-index: auto !important;
+  transform: none !important;
+  animation: none !important;
+  min-width: 0;
+  width: 100%;
+  margin: 26px 0 0;
+  padding: 68px 28px 30px;
+  border: 1px solid #e8e5ed;
+  border-radius: 22px;
+  background: #fbfafc;
+  color: #292633;
+  box-shadow: 0 10px 28px rgba(35, 28, 48, 0.055);
+  scroll-margin-top: 24px;
+  overflow: visible;
+}
+
+.report-section::before {
+  top: 24px;
+  left: 28px;
+  color: #786b91;
+  font-size: 12px;
+  line-height: 1.4;
+  letter-spacing: 1.6px;
+}
+
+/* Product overview remains the dark hero, but its image and title
+   are kept in separate, shrink-safe columns. */
+#overview {
+  display: block;
+  padding: 30px;
+  overflow: hidden;
+  background: linear-gradient(135deg, #2c2738 0%, #211e2b 100%);
+  color: #f7f4fb;
+}
+
+#overview .product-header {
+  display: grid;
+  grid-template-columns: 148px minmax(0, 1fr);
+  align-items: center;
+  gap: 26px;
+  width: 100%;
+  min-width: 0;
+  margin: 0 0 28px;
+}
+
+#overview .product-image-wrap {
+  width: 148px;
+  height: 148px;
+  min-width: 0;
+  flex: none;
+  box-sizing: border-box;
+  padding: 9px;
+  overflow: hidden;
+  border-radius: 20px;
+  background: #fff;
+  box-shadow: 0 12px 30px rgba(0,0,0,.2);
+}
+
+#overview .product-image {
+  display: block;
+  width: 100%;
+  height: 100%;
+  max-width: 100%;
+  object-fit: contain;
+}
+
+#overview .product-header > div:not(.product-image-wrap) {
+  min-width: 0;
+  max-width: 100%;
+}
+
+#overview .product-header h1 {
+  max-width: 100%;
+  margin: 8px 0 12px;
+  color: #faf8ff;
+  font-size: clamp(27px, 3.1vw, 48px);
+  line-height: 1.12;
+  letter-spacing: -1.3px;
+  overflow-wrap: anywhere;
+  word-break: normal;
+}
+
+#overview .product-header p,
+#overview .product-header .hero-editorial {
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
+/* Light report sections: explicitly restore contrast instead of
+   inheriting the dark hero's low-contrast text colours. */
+#sentiment, #platforms, #features, #pros-cons, #voice, #verdict, #reviews {
+  background: #fbfafc;
+  color: #292633;
+}
+
+#sentiment .section-heading h2,
+#platforms .section-heading h2,
+#features .section-heading h2,
+#pros-cons .section-heading h2,
+#voice .section-heading h2,
+#verdict .section-heading h2,
+#reviews .section-heading h2,
+.report-section h2,
+.report-section h3,
+.report-section h4 {
+  color: #292633;
+}
+
+.report-section p,
+.report-section li,
+.report-section label,
+.report-section small,
+.report-section .panel-heading p,
+.report-section .panel-footnote {
+  color: #625d6b;
+}
+
+.report-section .panel,
+#sentiment .panel,
+#platforms .panel,
+#features .panel,
+#reviews .panel,
+#pros-cons .panel,
+#pros-cons .pros-panel,
+#pros-cons .cons-panel {
+  min-width: 0;
+  color: #292633;
+  background: #fff;
+  border: 1px solid #e9e6ee;
+  border-radius: 18px;
+  box-shadow: 0 8px 24px rgba(35, 28, 48, .045);
+  padding: 22px;
+}
+
+#sentiment .panel-heading h3,
+#platforms .panel-heading h3,
+#features .panel-heading h3,
+#reviews .panel-heading h3,
+#pros-cons .panel-heading h3 {
+  color: #292633;
+}
+
+#sentiment .panel-heading p:not(.eyebrow),
+#platforms .panel-heading p:not(.eyebrow),
+#features .panel-heading p:not(.eyebrow),
+#reviews .panel-heading p:not(.eyebrow),
+#pros-cons .panel-heading p:not(.eyebrow),
+#sentiment .panel-footnote,
+#platforms .panel-footnote,
+#features .panel-footnote {
+  color: #625d6b;
+}
+
+#sentiment .perception-panel {
+  padding: 24px;
+  background: #fff;
+  border: 1px solid #e9e6ee;
+  border-radius: 18px;
+}
+
+#sentiment .perception-highlight {
+  background: #f1f7f3;
+  border: 1px solid #dcebe1;
+  border-radius: 16px;
+  color: #292633;
+}
+#sentiment .perception-highlight span { color: #547663; }
+#sentiment .perception-highlight strong { color: #246348; }
+#sentiment .perception-highlight p,
+#sentiment .perception-detail p,
+#sentiment .perception-detail strong { color: #34303c; }
+
+#sentiment .two-column {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  align-items: stretch;
+  gap: 20px;
+}
+#sentiment .two-column > * { min-width: 0; }
+
+/* Keep chart labels, legends and data readable on light panels. */
+.platform-chart-label,
+.platform-chart-row > strong,
+.feature-label strong,
+.feature-label > span,
+.chart-legend > span,
+.data-table th,
+.data-table td,
+.text-button {
+  color: #383341;
+}
+
+/* Prevent long names, URLs and review text from forcing horizontal overlap. */
+.report-section *, #overview * { min-width: 0; }
+.report-section h1, .report-section h2, .report-section h3,
+.report-section p, .report-section a, .report-section li,
+.review-item, .voice-card {
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 760px) {
+  .report-section { padding: 62px 16px 22px; border-radius: 17px; }
+  .report-section::before { left: 16px; }
+  #overview { padding: 22px 16px; }
+  #overview .product-header {
+    grid-template-columns: 104px minmax(0, 1fr);
+    gap: 15px;
+  }
+  #overview .product-image-wrap { width: 104px; height: 104px; }
+  #overview .product-header h1 {
+    font-size: clamp(23px, 6vw, 34px);
+    letter-spacing: -.7px;
+  }
+  #sentiment .two-column { grid-template-columns: minmax(0, 1fr); }
+  .report-section .panel,
+  #sentiment .panel,
+  #sentiment .perception-panel { padding: 16px; }
+}
+
+@media (max-width: 420px) {
+  #overview .product-header { grid-template-columns: 84px minmax(0, 1fr); gap: 12px; }
+  #overview .product-image-wrap { width: 84px; height: 84px; border-radius: 14px; }
+  #overview .product-header h1 { font-size: 22px; }
+}
+
+/* FINAL READABILITY FIX: one section label only, with explicit contrast. */
+.report-section::before {
+  content: none !important;
+  display: none !important;
+}
+
+.keyword-block,
+.complaints-block { color: #292633 !important; }
+
+.keyword-block .insight-kicker,
+.complaints-block .insight-kicker {
+  display: block;
+  color: #383341 !important;
+  font-weight: 800;
+  letter-spacing: 1.1px;
+  opacity: 1 !important;
+}
+
+.complaints-block .insight-kicker.negative-text { color: #a33f64 !important; }
+.keyword-pills { align-items: center; gap: 9px; }
+.keyword-pill {
+  color: #302b39 !important;
+  background: #f3eff9 !important;
+  border: 1px solid #e5dcef !important;
+  opacity: 1 !important;
+  min-height: 36px;
+  padding: 7px 12px;
+  line-height: 1.35;
+}
+.keyword-pill strong { color: #7650a8 !important; margin-left: 3px; font-weight: 800; }
+.complaints-list { gap: 10px; }
+.complaint-row {
+  align-items: flex-start;
+  background: #fff7fa !important;
+  border: 1px solid #f0dce5 !important;
+  color: #302b39 !important;
+  opacity: 1 !important;
+}
+.complaint-row > div { flex: 1 1 auto; min-width: 0; }
+.complaint-row strong {
+  color: #302b39 !important;
+  font-size: 14px;
+  line-height: 1.45;
+  opacity: 1 !important;
+}
+.complaint-row p {
+  color: #514957 !important;
+  font-size: 13px;
+  line-height: 1.5;
+  opacity: 1 !important;
+}
+.complaint-row > span {
+  flex: 0 0 auto;
+  color: #9b3f63 !important;
+  font-weight: 750;
+  opacity: 1 !important;
+}
+@media (max-width: 600px) {
+  .complaint-row { flex-direction: column; gap: 7px; }
+  .complaint-row > span { white-space: normal; }
+}

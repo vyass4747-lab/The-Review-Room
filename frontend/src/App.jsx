@@ -1837,7 +1837,7 @@ function App() {
 
           {!loading && data && (
 
-            <div className="report-content report-book">
+            <div className="report-content">
 
               {/* PRODUCT OVERVIEW */}
 
